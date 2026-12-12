@@ -23,6 +23,7 @@ from napari._vispy.utils.cursor import QtCursorVisual
 from napari._vispy.utils.gl import get_max_texture_sizes
 from napari._vispy.utils.qt_font import FontInfo, QtFontManager
 from napari._vispy.utils.visual import create_vispy_overlay
+from napari.components._camera_controller import CameraController
 from napari.components._viewer_constants import CanvasPosition
 from napari.components.overlays import CanvasOverlay
 from napari.settings import get_settings
@@ -256,6 +257,22 @@ class VispyCanvas:
         self._scene_canvas.events.mouse_press.connect(self._on_mouse_press)
         self._scene_canvas.events.mouse_release.connect(self._on_mouse_release)
         self._scene_canvas.events.mouse_wheel.connect(self._on_mouse_wheel)
+        # the camera responds after napari's mouse callbacks, which may mark
+        # the event handled (e.g. when painting)
+        self._camera_controller = CameraController(
+            self.viewer.scene.camera, self.viewer.dims
+        )
+        for event_type in (
+            'mouse_press',
+            'mouse_move',
+            'mouse_release',
+            'mouse_wheel',
+            'gesture_zoom',
+        ):
+            # not every VisPy version or backend has gesture events
+            emitter = getattr(self._scene_canvas.events, event_type, None)
+            if emitter is not None:
+                emitter.connect(self._on_camera_mouse_event, position='last')
         self._scene_canvas.events.resize.connect(self._on_vispy_size_change)
         self._scene_canvas.events.draw.connect(self.on_draw, position='last')
         self.viewer.cursor.events.style.connect(self._on_cursor)
@@ -664,6 +681,36 @@ class VispyCanvas:
         None
         """
         self._process_mouse_event(mouse_wheel_callbacks, event)
+
+    def _on_camera_mouse_event(self, event: MouseEvent) -> None:
+        """Forward pointer input to the camera controller."""
+        if event.type == 'mouse_release':
+            # always end a drag, even if a callback handled the release
+            self._camera_controller.mouse_release()
+            return
+        if event.handled or event.pos is None:
+            return
+        if event.type == 'mouse_wheel' and len(event.modifiers) > 0:
+            return
+        anchor = event.press_event if event.press_event is not None else event
+        view = self._get_viewbox_at(anchor.pos)[0]
+        if view is None:
+            return
+        pos = np.asarray(event.pos[:2]) - view.transform.translate[:2]
+        size = tuple(view.size)
+        ctrl = self._camera_controller
+        if event.type == 'mouse_press':
+            ctrl.mouse_press(
+                pos, event.button, event.modifiers, view_size=size
+            )
+        elif event.type == 'mouse_move':
+            ctrl.mouse_move(
+                pos, event.buttons, event.modifiers, view_size=size
+            )
+        elif event.type == 'mouse_wheel':
+            ctrl.mouse_wheel(pos, event.delta, view_size=size)
+        elif event.type == 'gesture_zoom':
+            ctrl.pinch(pos, event.scale, view_size=size)
 
     @property
     def _viewbox_corners_in_world(self) -> npt.NDArray[np.floating]:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 import numpy as np
 from vispy.scene import ArcballCamera, BaseCamera, PanZoomCamera
@@ -185,10 +185,10 @@ class VispyCamera:
         self._dims = dims
 
         # Create 2D camera
-        self._2D_camera = MouseToggledPanZoomCamera(aspect=1)
+        self._2D_camera = ModelDrivenPanZoomCamera(aspect=1)
 
         # Create 3D camera
-        self._3D_camera = MouseToggledArcballCamera(fov=0)
+        self._3D_camera = ModelDrivenArcballCamera(fov=0)
 
         self._view.camera = (
             self._2D_camera if dims.ndisplay == 2 else self._3D_camera
@@ -202,8 +202,6 @@ class VispyCamera:
         self._camera.events.zoom.connect(self._on_zoom_change)
         self._camera.events.angles.connect(self._on_angles_change)
         self._camera.events.perspective.connect(self._on_perspective_change)
-        self._camera.events.mouse_pan.connect(self._on_mouse_toggles_change)
-        self._camera.events.mouse_zoom.connect(self._on_mouse_toggles_change)
         self._camera.events.orientation.connect(self._on_orientation_change)
 
     @property
@@ -212,7 +210,7 @@ class VispyCamera:
         Note that angles might be different than the ones that might have generated the quaternion.
         """
 
-        if isinstance(self._view.camera, MouseToggledArcballCamera):
+        if isinstance(self._view.camera, ModelDrivenArcballCamera):
             return vispy_quat_to_napari_angles(
                 self._view.camera._quaternion, self._camera.orientation
             )
@@ -225,7 +223,7 @@ class VispyCamera:
             return
 
         # Only update angles if current camera is 3D camera
-        if isinstance(self._view.camera, MouseToggledArcballCamera):
+        if isinstance(self._view.camera, ModelDrivenArcballCamera):
             quat = napari_angles_to_vispy_quat(
                 self._camera.angles, self._camera.orientation
             )
@@ -234,7 +232,7 @@ class VispyCamera:
     @property
     def center(self) -> Vector3D:
         """tuple: Center point of camera view for 2D or 3D viewing."""
-        if isinstance(self._view.camera, MouseToggledArcballCamera):
+        if isinstance(self._view.camera, ModelDrivenArcballCamera):
             center = tuple(self._view.camera.center)
         else:
             # in 2D, we arbitrarily choose 0.0 as the center in z
@@ -253,7 +251,7 @@ class VispyCamera:
     def zoom(self) -> float:
         """float: Scale from canvas pixels to world pixels."""
         viewbox_size = np.array(self._view.rect.size)
-        if isinstance(self._view.camera, MouseToggledArcballCamera):
+        if isinstance(self._view.camera, ModelDrivenArcballCamera):
             # For fov = 0.0 normalize scale factor by canvas size to get scale factor.
             # Note that the scaling is stored in the `_projection` property of the
             # camera which is updated in vispy here
@@ -276,7 +274,7 @@ class VispyCamera:
             return
         viewbox_size = np.array(self._view.rect.size)
         scale = np.array(viewbox_size) / zoom
-        if isinstance(self._view.camera, MouseToggledArcballCamera):
+        if isinstance(self._view.camera, ModelDrivenArcballCamera):
             self._view.camera.scale_factor = np.min(scale)
         else:
             # Set view rectangle, as left, right, width, height
@@ -295,22 +293,6 @@ class VispyCamera:
         self._3D_camera.fov = perspective
         self._view.camera.view_changed()
 
-    @property
-    def mouse_zoom(self) -> bool:
-        return self._view.camera.mouse_zoom
-
-    @mouse_zoom.setter
-    def mouse_zoom(self, mouse_zoom: bool) -> None:
-        self._view.camera.mouse_zoom = mouse_zoom
-
-    @property
-    def mouse_pan(self) -> bool:
-        return self._view.camera.mouse_pan
-
-    @mouse_pan.setter
-    def mouse_pan(self, mouse_pan: bool) -> None:
-        self._view.camera.mouse_pan = mouse_pan
-
     def _on_ndisplay_change(self) -> None:
         # remove previous camera from children
         self._view.camera.parent = None
@@ -320,15 +302,10 @@ class VispyCamera:
         else:
             self._view.camera = self._2D_camera
 
-        self._on_mouse_toggles_change()
         self._on_center_change()
         self._on_zoom_change()
         self._on_orientation_change()
         self._on_perspective_change()
-
-    def _on_mouse_toggles_change(self) -> None:
-        self.mouse_pan = self._camera.mouse_pan
-        self.mouse_zoom = self._camera.mouse_zoom
 
     def _on_center_change(self) -> None:
         self.center = self._camera.center[-self._dims.ndisplay :]
@@ -354,45 +331,24 @@ class VispyCamera:
     def on_draw(self, _event: VispyEvent) -> None:
         """Called whenever the canvas is drawn.
 
-        Update camera model angles, center, and zoom.
+        Re-apply the camera model if the viewbox size changed. The model is
+        the source of truth, so nothing is copied back from VisPy.
         """
-        # if the viewboxsize changed since last time, we need to update
         viewbox_size = np.array(self._view.rect.size)
         if not np.allclose(self._last_viewbox_size, viewbox_size):
             self._last_viewbox_size = viewbox_size
             self._on_ndisplay_change()
 
-        if not np.allclose(self.angles, self._camera.angles) and isinstance(
-            self._view.camera,
-            MouseToggledArcballCamera,
-        ):
-            with self._camera.events.angles.blocker(self._on_angles_change):
-                self._camera.angles = self.angles
-        if not np.allclose(self.center, self._camera.center):
-            with self._camera.events.center.blocker(self._on_center_change):
-                self._camera.center = self.center
-        if not np.allclose(self.zoom, self._camera.zoom):
-            with self._camera.events.zoom.blocker(self._on_zoom_change):
-                self._camera.zoom = self.zoom
-        if not np.allclose(self.perspective, self._camera.perspective):
-            with self._camera.events.perspective.blocker(
-                self._on_perspective_change
-            ):
-                self._camera.perspective = self.perspective
 
-
-def add_mouse_pan_zoom_toggles(
+def make_model_driven(
     vispy_camera_cls: type[BaseCamera],
 ) -> type[BaseCamera]:
-    """Add separate mouse pan and mouse zoom toggles to VisPy.
+    """Make a VisPy camera class follow the napari camera model only.
 
-    By default, VisPy uses an ``interactive`` toggle that turns *both*
-    panning and zooming on and off. This decorator adds separate toggles,
-    ``mouse_pan`` and ``mouse_zoom``, to enable controlling them
-    separately.
-
-    This also overrides viewbox_mouse_event and viewbox_key_event which are
-    called unnecessarily for us and cause exceptions in some cases.
+    Mouse interaction is handled by
+    :class:`napari.components._camera_controller.CameraController`, which
+    updates the napari ``Camera`` model; the VisPy camera then follows the
+    model. So the VisPy camera ignores mouse and key events itself.
 
     Parameters
     ----------
@@ -405,23 +361,8 @@ def add_mouse_pan_zoom_toggles(
     """
 
     class _vispy_camera_cls(vispy_camera_cls):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            self.mouse_pan = True
-            self.mouse_zoom = True
-
         def viewbox_mouse_event(self, event: VispyEvent) -> None:
-            if (
-                self.mouse_zoom
-                and event.type in ('mouse_wheel', 'gesture_zoom')
-            ) or (
-                self.mouse_pan
-                and event.type
-                in ('mouse_move', 'mouse_press', 'mouse_release')
-            ):
-                super().viewbox_mouse_event(event)
-            else:
-                event.handled = False
+            return
 
         def viewbox_resize_event(self, event: VispyEvent) -> None:
             # due to the 2d/3d switching of cameras, sometimes we momentarily
@@ -432,17 +373,10 @@ def add_mouse_pan_zoom_toggles(
             super().viewbox_resize_event(event)
 
         def viewbox_key_event(self, event: VispyEvent) -> None:
-            """ViewBox key event handler.
-
-            Parameters
-            ----------
-            event : vispy.util.event.Event
-                The vispy event that triggered this method.
-            """
             return
 
     return _vispy_camera_cls
 
 
-MouseToggledPanZoomCamera = add_mouse_pan_zoom_toggles(PanZoomCamera)
-MouseToggledArcballCamera = add_mouse_pan_zoom_toggles(ArcballCamera)
+ModelDrivenPanZoomCamera = make_model_driven(PanZoomCamera)
+ModelDrivenArcballCamera = make_model_driven(ArcballCamera)

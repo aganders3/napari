@@ -26,7 +26,9 @@ def make(ndisplay=2, orientation=ORIENTATIONS[0], **camera_kwargs):
 
 
 def world_2d(ctrl, pos):
-    return ctrl._view_to_world_2d(pos, SIZE)
+    return ctrl._view_to_world_2d(
+        np.asarray(pos, float), np.asarray(SIZE, float)
+    )
 
 
 def drag(ctrl, points, button, mods=()):

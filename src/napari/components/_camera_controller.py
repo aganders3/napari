@@ -88,7 +88,7 @@ def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
     )
 
 
-def _arcball(xy: Sequence[float], wh: Sequence[float]) -> np.ndarray:
+def _arcball(xy: np.ndarray, wh: np.ndarray) -> np.ndarray:
     """Map a view position onto the arcball sphere as a pure quaternion.
 
     Adapted from VisPy (``vispy.scene.cameras.arcball._arcball``), itself
@@ -145,6 +145,10 @@ def arcball_quat_to_angles(
     return angles_from_view_and_up_directions(view, up, orientation)
 
 
+def _vec2(values: Sequence[float]) -> np.ndarray:
+    return np.asarray(values, dtype=float)[:2]
+
+
 def _modifier_names(modifiers: Collection[object]) -> set[str]:
     return {str(getattr(m, 'name', m)).lower() for m in modifiers}
 
@@ -174,7 +178,11 @@ class CameraController:
         self._press_pos: np.ndarray | None = None
         self._last_pos: np.ndarray | None = None
         # gesture start values, captured on the first move of a drag
-        self._start: dict[str, object] = {}
+        self._start_zoom: float | None = None
+        self._start_fov: float | None = None
+        self._start_center: np.ndarray | None = None
+        self._pan_quat: np.ndarray | None = None
+        self._rotate_last: np.ndarray | None = None
         # arcball quaternion accumulated during a rotation drag, and the
         # angles we last wrote, so external changes mid-drag are picked up
         self._quat: np.ndarray | None = None
@@ -192,11 +200,10 @@ class CameraController:
         view_size: Sequence[float],
     ) -> bool:
         """Start a drag. Returns True if a camera drag may follow."""
-        self._press_pos = np.asarray(pos, dtype=float)[:2]
+        self._press_pos = _vec2(pos)
         self._last_pos = self._press_pos
-        self._start = {}
-        self._quat = None
-        return bool(self.camera.mouse_pan)
+        self._reset_gesture()
+        return self.camera.mouse_pan
 
     def mouse_move(
         self,
@@ -209,14 +216,14 @@ class CameraController:
         """Continue a drag started by :meth:`mouse_press`."""
         if self._press_pos is None:
             return False
-        p2 = np.asarray(pos, dtype=float)[:2]
+        p2 = _vec2(pos)
         p_last = self._last_pos if self._last_pos is not None else p2
         self._last_pos = p2
         if not self.camera.mouse_pan:
             return False
         buttons = set(buttons)
         mods = _modifier_names(modifiers)
-        size = np.asarray(view_size, dtype=float)[:2]
+        size = _vec2(view_size)
         if np.any(size <= 0):
             return False
         if self.dims.ndisplay == 2:
@@ -235,10 +242,17 @@ class CameraController:
         dragging = self._press_pos is not None
         self._press_pos = None
         self._last_pos = None
-        self._start = {}
+        self._reset_gesture()
+        return dragging and self.camera.mouse_pan
+
+    def _reset_gesture(self) -> None:
+        self._start_zoom = None
+        self._start_fov = None
+        self._start_center = None
+        self._pan_quat = None
+        self._rotate_last = None
         self._quat = None
         self._quat_angles = None
-        return dragging and bool(self.camera.mouse_pan)
 
     def mouse_wheel(
         self,
@@ -253,7 +267,7 @@ class CameraController:
         dy = float(delta[1])
         if self.dims.ndisplay == 2:
             factor = (1 + ZOOM_FACTOR) ** (30 * dy)
-            self._zoom_about_2d(factor, pos, view_size)
+            self._zoom_about_2d(factor, _vec2(pos), _vec2(view_size))
         else:
             self.camera.zoom = self.camera.zoom * WHEEL_ZOOM_3D**dy
         return True
@@ -270,7 +284,7 @@ class CameraController:
             return False
         factor = 1.0 / (1.0 - float(scale))
         if self.dims.ndisplay == 2:
-            self._zoom_about_2d(factor, pos, view_size)
+            self._zoom_about_2d(factor, _vec2(pos), _vec2(view_size))
         else:
             self.camera.zoom = self.camera.zoom * factor
         return True
@@ -288,11 +302,11 @@ class CameraController:
         )
 
     def _view_to_world_2d(
-        self, pos: Sequence[float], view_size: Sequence[float]
+        self, pos: np.ndarray, view_size: np.ndarray
     ) -> np.ndarray:
         """Map an (x, y) view position to displayed (row, col) world coords."""
-        yx = np.asarray(pos, dtype=float)[1::-1]
-        half_hw = np.asarray(view_size, dtype=float)[1::-1] / 2
+        yx = pos[1::-1]
+        half_hw = view_size[1::-1] / 2
         return (
             yx - half_hw
         ) * self._flips_2d() / self.camera.zoom + np.asarray(
@@ -300,13 +314,17 @@ class CameraController:
         )
 
     def _set_center_2d(self, center_yx: np.ndarray) -> None:
-        self.camera.center = (self.camera.center[0], *map(float, center_yx))
+        self.camera.center = (
+            self.camera.center[0],
+            float(center_yx[0]),
+            float(center_yx[1]),
+        )
 
     def _zoom_about_2d(
         self,
         factor: float,
-        pos: Sequence[float],
-        view_size: Sequence[float],
+        pos: np.ndarray,
+        view_size: np.ndarray,
     ) -> None:
         """Multiply zoom by ``factor`` keeping the world point at ``pos`` fixed."""
         anchor = self._view_to_world_2d(pos, view_size)
@@ -356,15 +374,17 @@ class CameraController:
             self._rotate(p2, size)
             return True
         if RIGHT in buttons and not mods:
-            start = self._start.setdefault('zoom', self.camera.zoom)
-            self.camera.zoom = float(start) / (1 + ZOOM_FACTOR) ** d[1]
+            if self._start_zoom is None:
+                self._start_zoom = self.camera.zoom
+            self.camera.zoom = self._start_zoom / (1 + ZOOM_FACTOR) ** d[1]
             return True
         if LEFT in buttons and 'shift' in mods:
             self._pan_3d(p1, p2, size)
             return True
         if RIGHT in buttons and 'shift' in mods:
-            start = self._start.setdefault('fov', self.camera.perspective)
-            fov = float(start) - d[1] / FOV_PIXELS_PER_DEGREE
+            if self._start_fov is None:
+                self._start_fov = self.camera.perspective
+            fov = self._start_fov - d[1] / FOV_PIXELS_PER_DEGREE
             self.camera.perspective = min(180.0, max(0.0, fov))
             return True
         return False
@@ -378,12 +398,12 @@ class CameraController:
         return self._quat
 
     def _rotate(self, p2: np.ndarray, size: np.ndarray) -> None:
-        p1 = self._start.setdefault('rotate_last', p2)
+        p1 = p2 if self._rotate_last is None else self._rotate_last
         q = _quat_mul(
-            _quat_mul(_arcball(p2, size), _arcball(p1, size)),  # type: ignore[arg-type]
+            _quat_mul(_arcball(p2, size), _arcball(p1, size)),
             self._current_quat(),
         )
-        self._start['rotate_last'] = p2
+        self._rotate_last = p2
         self._quat = q
         angles = arcball_quat_to_angles(q, self.camera.orientation)
         self.camera.angles = angles
@@ -395,10 +415,9 @@ class CameraController:
     ) -> None:
         from scipy.spatial.transform import Rotation
 
-        start = self._start.get('center')
-        if start is None:
-            start = self._start['center'] = np.asarray(self.camera.center)
-            self._start['pan_quat'] = angles_to_arcball_quat(
+        if self._start_center is None or self._pan_quat is None:
+            self._start_center = np.asarray(self.camera.center, dtype=float)
+            self._pan_quat = angles_to_arcball_quat(
                 self.camera.angles, self.camera.orientation
             )
         # the arcball camera's scale factor is the smaller view side / zoom
@@ -407,7 +426,7 @@ class CameraController:
         dist[1] *= -1
         # VisPy rotates the screen offset by the *inverse* of the quaternion
         # axis-angle, here without the (x, z, y) permutation used elsewhere.
-        w, x, y, z = self._start['pan_quat']  # type: ignore[misc]
+        w, x, y, z = self._pan_quat
         angle = 2 * np.arccos(np.clip(w, -1.0, 1.0))
         norm = np.sqrt(x * x + y * y + z * z)
         axis = np.array([x, y, z]) / norm if norm else np.array([1.0, 0, 0])
@@ -419,6 +438,5 @@ class CameraController:
         delta_xyz = np.array([a, c, b]) * _flip_factors_3d(
             self.camera.orientation
         )
-        self.camera.center = tuple(
-            map(float, np.asarray(start) + delta_xyz[::-1])
-        )
+        z, y, x = self._start_center + delta_xyz[::-1]
+        self.camera.center = (float(z), float(y), float(x))

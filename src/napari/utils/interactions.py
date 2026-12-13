@@ -15,7 +15,7 @@ from napari.utils.key_bindings import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator
 
-    from napari._vispy.mouse_event import NapariMouseEvent
+    from napari.utils._mouse_event import MouseEvent as NapariMouseEvent
     from napari.utils._proxies import ReadOnlyWrapper
     from napari.utils.mouse_bindings import MousemapProvider
 

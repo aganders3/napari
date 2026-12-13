@@ -13,7 +13,7 @@ from napari.utils._proxies import ReadOnlyWrapper
 
 @dataclass
 class MouseEvent:
-    """Create a subclass for simulating vispy mouse events."""
+    """Simulate napari mouse events."""
 
     type: str
     is_dragging: bool = False
@@ -31,6 +31,7 @@ class MouseEvent:
     dims_displayed: list[int] = field(default_factory=lambda: [0, 1])
     dims_point: list[int] = field(default_factory=lambda: [0, 0])
     delta: tuple[float, float] | None = None
+    inverted: bool = False
     native: bool | None = None
 
 

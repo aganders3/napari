@@ -12,31 +12,23 @@ from napari.utils._test_utils import read_only_mouse_event
 from napari.utils.interactions import mouse_wheel_callbacks
 
 
-class WheelEvent:
-    def __init__(self, inverted) -> None:
-        self._inverted = inverted
-
-    def inverted(self):
-        return self._inverted
-
-
 @pytest.mark.parametrize(
-    ('modifiers', 'native', 'expected_dim'),
+    ('modifiers', 'inverted', 'expected_dim'),
     [
-        ([], WheelEvent(True), [[5, 5, 5], [5, 5, 5], [5, 5, 5], [5, 5, 5]]),
+        ([], True, [[5, 5, 5], [5, 5, 5], [5, 5, 5], [5, 5, 5]]),
         (
             ['Control'],
-            WheelEvent(False),
+            False,
             [[5, 5, 5], [4, 5, 5], [3, 5, 5], [2, 5, 5]],
         ),
         (
             ['Control'],
-            WheelEvent(True),
+            True,
             [[5, 5, 5], [6, 5, 5], [7, 5, 5], [8, 5, 5]],
         ),
     ],
 )
-def test_paint(modifiers, native, expected_dim):
+def test_paint(modifiers, inverted, expected_dim):
     """Test painting labels with circle/square brush."""
     viewer = ViewerModel()
     data = np.random.random((10, 10, 10))
@@ -48,14 +40,14 @@ def test_paint(modifiers, native, expected_dim):
 
     # Simulate tiny scroll
     event = read_only_mouse_event(
-        delta=[0, 0.6], modifiers=modifiers, native=native, type='wheel'
+        delta=[0, 0.6], modifiers=modifiers, inverted=inverted, type='wheel'
     )
     mouse_wheel_callbacks(viewer, event)
     assert np.equal(viewer.dims.point, expected_dim[0]).all()
 
     # Simulate tiny scroll
     event = read_only_mouse_event(
-        delta=[0, 0.6], modifiers=modifiers, native=native, type='wheel'
+        delta=[0, 0.6], modifiers=modifiers, inverted=inverted, type='wheel'
     )
 
     mouse_wheel_callbacks(viewer, event)
@@ -63,14 +55,14 @@ def test_paint(modifiers, native, expected_dim):
 
     # Simulate tiny scroll
     event = read_only_mouse_event(
-        delta=[0, 0.9], modifiers=modifiers, native=native, type='wheel'
+        delta=[0, 0.9], modifiers=modifiers, inverted=inverted, type='wheel'
     )
     mouse_wheel_callbacks(viewer, event)
     assert np.equal(viewer.dims.point, expected_dim[2]).all()
 
     # Simulate large scroll
     event = read_only_mouse_event(
-        delta=[0, 3], modifiers=modifiers, native=native, type='wheel'
+        delta=[0, 3], modifiers=modifiers, inverted=inverted, type='wheel'
     )
     mouse_wheel_callbacks(viewer, event)
     assert np.equal(viewer.dims.point, expected_dim[3]).all()
@@ -155,7 +147,7 @@ def test_layers_scroll_selection():
     event = read_only_mouse_event(
         delta=[0, 1.0],
         modifiers=['Alt'],
-        native=WheelEvent(False),
+        inverted=False,
         type='wheel',
     )
     mouse_wheel_callbacks(viewer, event)
@@ -166,7 +158,7 @@ def test_layers_scroll_selection():
     event = read_only_mouse_event(
         delta=[0, 1.0],
         modifiers=['Alt'],
-        native=WheelEvent(True),
+        inverted=True,
         type='wheel',
     )
     mouse_wheel_callbacks(viewer, event)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, TypeAlias, cast
+import warnings
+from functools import cache
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
 from vispy.scene import ArcballCamera, BaseCamera, PanZoomCamera
@@ -380,3 +382,79 @@ def make_model_driven(
 
 ModelDrivenPanZoomCamera = make_model_driven(PanZoomCamera)
 ModelDrivenArcballCamera = make_model_driven(ArcballCamera)
+
+
+# Deprecated helpers kept for downstream code. napari no longer uses them:
+# its VisPy cameras are model-driven (see make_model_driven) and mouse
+# interaction lives in napari.components._camera_controller. napari-plot
+# imports add_mouse_pan_zoom_toggles to build its own interactive camera, so
+# removing it outright would break that plugin at import time.
+
+
+def _add_mouse_pan_zoom_toggles(
+    vispy_camera_cls: type[BaseCamera],
+) -> type[BaseCamera]:
+    class _vispy_camera_cls(vispy_camera_cls):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.mouse_pan = True
+            self.mouse_zoom = True
+
+        def viewbox_mouse_event(self, event: VispyEvent) -> None:
+            if (
+                self.mouse_zoom
+                and event.type in ('mouse_wheel', 'gesture_zoom')
+            ) or (
+                self.mouse_pan
+                and event.type
+                in ('mouse_move', 'mouse_press', 'mouse_release')
+            ):
+                super().viewbox_mouse_event(event)
+            else:
+                event.handled = False
+
+        def viewbox_resize_event(self, event: VispyEvent) -> None:
+            if self not in event.source.scene.children:
+                return
+            super().viewbox_resize_event(event)
+
+        def viewbox_key_event(self, event: VispyEvent) -> None:
+            return
+
+    return _vispy_camera_cls
+
+
+_DEPRECATED = (
+    'is deprecated since napari 0.7.0 and will be removed in 0.8.0. napari '
+    'cameras are now driven by napari.components._camera_controller.'
+)
+
+
+def add_mouse_pan_zoom_toggles(
+    vispy_camera_cls: type[BaseCamera],
+) -> type[BaseCamera]:
+    """Add separate mouse pan and mouse zoom toggles to a VisPy camera.
+
+    Deprecated; napari no longer uses it. Kept for downstream code.
+    """
+    warnings.warn(
+        f'add_mouse_pan_zoom_toggles {_DEPRECATED}',
+        FutureWarning,
+        stacklevel=2,
+    )
+    return _add_mouse_pan_zoom_toggles(vispy_camera_cls)
+
+
+@cache
+def _deprecated_camera_class(name: str) -> type[BaseCamera]:
+    base = (
+        PanZoomCamera if name == 'MouseToggledPanZoomCamera' else ArcballCamera
+    )
+    return _add_mouse_pan_zoom_toggles(base)
+
+
+def __getattr__(name: str) -> Any:
+    if name in ('MouseToggledPanZoomCamera', 'MouseToggledArcballCamera'):
+        warnings.warn(f'{name} {_DEPRECATED}', FutureWarning, stacklevel=2)
+        return _deprecated_camera_class(name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

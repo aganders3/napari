@@ -304,3 +304,16 @@ def test_vispy_quat_roundtrip(qapp, orientation, angles):
     view, up = view_and_up_directions_from_angles(angles, orientation)
     assert np.allclose(view_recovered, view)
     assert np.allclose(up_recovered, up)
+
+
+def test_deprecated_mouse_toggled_camera_helpers():
+    """Kept working, with a warning, for downstream code such as napari-plot."""
+    from vispy.scene import PanZoomCamera
+
+    from napari._vispy import camera as camera_module
+
+    with pytest.warns(FutureWarning, match='add_mouse_pan_zoom_toggles'):
+        cls = camera_module.add_mouse_pan_zoom_toggles(PanZoomCamera)
+    assert cls().mouse_pan
+    with pytest.warns(FutureWarning, match='MouseToggledArcballCamera'):
+        assert camera_module.MouseToggledArcballCamera().mouse_zoom

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from napari.utils._mouse_event import Key, MouseEvent
@@ -11,9 +12,6 @@ if TYPE_CHECKING:
     from vispy.app.canvas import MouseEvent as VispyMouseEvent
 
     VectorF64: TypeAlias = np.ndarray[tuple[int], np.dtype[np.float64]]
-
-# Kept for code that imports the old name.
-NapariMouseEvent = MouseEvent
 
 
 def _inverted(native: Any) -> bool:
@@ -50,3 +48,42 @@ def from_vispy_event(
         _backend_event=event,
         **napari_fields,
     )
+
+
+class NapariMouseEvent(MouseEvent):
+    """Deprecated: build a MouseEvent with the old constructor signature.
+
+    napari used to subclass VisPy's MouseEvent here and construct it as
+    ``NapariMouseEvent(event=..., view_direction=..., ...)``. Downstream
+    code (napari-plot) does the same, so this keeps that call working, with
+    a warning, and returns an ordinary napari MouseEvent.
+    """
+
+    def __init__(
+        self,
+        event: VispyMouseEvent,
+        view_direction: VectorF64 | None,
+        up_direction: VectorF64 | None,
+        camera_zoom: float,
+        position: VectorF64,
+        dims_displayed: list[int],
+        dims_point: list[float],
+        viewbox: tuple[int, int],
+    ) -> None:
+        warnings.warn(
+            'NapariMouseEvent is deprecated since napari 0.7.0 and will be '
+            'removed in 0.8.0; use napari._vispy.mouse_event.from_vispy_event.',
+            FutureWarning,
+            stacklevel=2,
+        )
+        converted = from_vispy_event(
+            event,
+            view_direction=view_direction,
+            up_direction=up_direction,
+            camera_zoom=camera_zoom,
+            position=position,
+            dims_displayed=dims_displayed,
+            dims_point=dims_point,
+            viewbox=viewbox,
+        )
+        self.__dict__.update(converted.__dict__)

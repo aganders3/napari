@@ -74,3 +74,25 @@ def test_unknown_attribute_without_backend_event():
     with pytest.raises(AttributeError):
         _ = event.source
     assert not event.is_dragging
+
+
+def test_deprecated_napari_mouse_event_constructor():
+    """The old constructor keeps working, with a warning, for napari-plot."""
+    from napari._vispy.mouse_event import NapariMouseEvent
+
+    vispy_event = VispyMouseEvent(type='mouse_press', pos=(1, 2), button=1)
+    with pytest.warns(FutureWarning, match='NapariMouseEvent'):
+        event = NapariMouseEvent(
+            event=vispy_event,
+            view_direction=None,
+            up_direction=None,
+            camera_zoom=2.0,
+            position=(3.0, 4.0),
+            dims_displayed=[0, 1],
+            dims_point=[0.0, 0.0],
+            viewbox=(0, 0),
+        )
+    assert isinstance(event, MouseEvent)
+    assert event.button == 1
+    assert event.position == (3.0, 4.0)
+    assert event.camera_zoom == 2.0

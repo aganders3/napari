@@ -17,7 +17,7 @@ from superqt.utils import qthrottled
 from vispy.scene import Grid, SceneCanvas as SceneCanvas_, ViewBox, Widget
 
 from napari._vispy.camera import VispyCamera
-from napari._vispy.mouse_event import NapariMouseEvent
+from napari._vispy.mouse_event import from_vispy_event
 from napari._vispy.overlays.base import VispyCanvasOverlay
 from napari._vispy.utils.cursor import QtCursorVisual
 from napari._vispy.utils.gl import get_max_texture_sizes
@@ -555,8 +555,8 @@ class VispyCanvas:
             # events kicks in properly. Ideally this should be done by us eventually.
             self._scene_canvas.native.mouseReleaseEvent(event.native)
 
-        napari_event = NapariMouseEvent(
-            event=event,
+        napari_event = from_vispy_event(
+            event,
             view_direction=self._calculate_view_direction(event.pos),
             up_direction=self.viewer.scene.camera.calculate_nd_up_direction(
                 self.viewer.dims.ndim, self.viewer.dims.displayed

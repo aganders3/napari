@@ -24,7 +24,7 @@ def dims_scroll(viewer, event) -> None:
     # always scroll by 1 at most, even if scroll wheel is set to
     # scroll many lines at once.
     delta = np.clip(event.delta[1], -1, 1)
-    forward = 1 if event.native.inverted() else -1
+    forward = 1 if event.inverted else -1
     viewer.dims._scroll_progress += delta * forward
     while abs(viewer.dims._scroll_progress) >= 1:
         if viewer.dims._scroll_progress < 0:
@@ -46,7 +46,7 @@ def layers_scroll(viewer, event) -> None:
     # Clip delta to +/- 1.0 to prevent skipping layers
     delta = np.clip(delta, -1, 1)
 
-    if event.native.inverted():
+    if event.inverted:
         viewer._layer_list_scroll_progress -= delta
     else:
         viewer._layer_list_scroll_progress += delta

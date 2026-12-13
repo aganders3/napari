@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Never
 from pydantic import BaseModel, Field, PrivateAttr
 
 if TYPE_CHECKING:
-    from napari._vispy.mouse_event import NapariMouseEvent
+    from napari.utils._mouse_event import MouseEvent as NapariMouseEvent
     from napari.utils._proxies import ReadOnlyWrapper
 
 

@@ -1,41 +1,67 @@
+"""Convert VisPy mouse events into napari's own MouseEvent."""
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeAlias
+import warnings
+from typing import TYPE_CHECKING, Any, TypeAlias
 
-from vispy.app.canvas import MouseEvent
+from napari.utils._mouse_event import Key, MouseEvent
 
 if TYPE_CHECKING:
     import numpy as np
+    from vispy.app.canvas import MouseEvent as VispyMouseEvent
 
     VectorF64: TypeAlias = np.ndarray[tuple[int], np.dtype[np.float64]]
 
 
-class NapariMouseEvent(MouseEvent):
-    """NapariMouseEvent extends MouseEvent to include additional information.
+def _inverted(native: Any) -> bool:
+    inverted = getattr(native, 'inverted', None)
+    return bool(inverted()) if callable(inverted) else False
 
-    Parameters
-    ----------
-    event : MouseEvent
-        The MouseEvent object to extend.
-    view_direction : np.ndarray or None
-        The direction of the camera view, or None if not viewing in 3D.
-    up_direction : np.ndarray or None
-        The direction of the camera up vector.
-    camera_zoom : float
-        The camera zoom level.
-    position : np.ndarray
-        The position of the mouse in world coordinates.
-    dims_displayed : list[int]
-        The dimensions displayed in the viewer.
-    dims_point : list[float]
-        The current ``viewer.dims.point``, unrelated to the mouse position.
-    viewbox : tuple[int, int]
-        The coordinates of the grid viewbox containing the mouse.
+
+def from_vispy_event(
+    event: VispyMouseEvent, nested: bool = True, **napari_fields: Any
+) -> MouseEvent:
+    """Make a napari MouseEvent from a VisPy one.
+
+    ``press_event`` and ``last_event`` are converted one level deep.
+    ``napari_fields`` sets the world-space fields (``position`` etc.).
+    """
+
+    def convert(other: VispyMouseEvent | None) -> MouseEvent | None:
+        if other is None or not nested:
+            return None
+        return from_vispy_event(other, nested=False)
+
+    return MouseEvent(
+        type=event.type,
+        pos=event.pos,
+        button=event.button,
+        buttons=tuple(event.buttons or ()),
+        modifiers=tuple(Key(getattr(m, 'name', m)) for m in event.modifiers),
+        delta=event.delta,
+        inverted=_inverted(event.native),
+        press_event=convert(event.press_event),
+        last_event=convert(event.last_event),
+        native=event.native,
+        handled=event.handled,
+        _backend_event=event,
+        **napari_fields,
+    )
+
+
+class NapariMouseEvent(MouseEvent):
+    """Deprecated: build a MouseEvent with the old constructor signature.
+
+    napari used to subclass VisPy's MouseEvent here and construct it as
+    ``NapariMouseEvent(event=..., view_direction=..., ...)``. Downstream
+    code (napari-plot) does the same, so this keeps that call working, with
+    a warning, and returns an ordinary napari MouseEvent.
     """
 
     def __init__(
         self,
-        event: MouseEvent,
+        event: VispyMouseEvent,
         view_direction: VectorF64 | None,
         up_direction: VectorF64 | None,
         camera_zoom: float,
@@ -44,25 +70,20 @@ class NapariMouseEvent(MouseEvent):
         dims_point: list[float],
         viewbox: tuple[int, int],
     ) -> None:
-        public_attrs = {
-            k: v for k, v in event.__dict__.items() if not k.startswith('_')
-        }
-        super().__init__(
-            type=event.type,
-            pos=event.pos,
-            button=event.button,
-            buttons=event.buttons,
-            modifiers=event.modifiers,
-            delta=event.delta,
-            last_event=event.last_event,
-            press_event=event.press_event,
-            native=event.native,
-            **public_attrs,
+        warnings.warn(
+            'NapariMouseEvent is deprecated since napari 0.7.0 and will be '
+            'removed in 0.8.0; use napari._vispy.mouse_event.from_vispy_event.',
+            FutureWarning,
+            stacklevel=2,
         )
-        self.view_direction = view_direction
-        self.up_direction = up_direction
-        self.camera_zoom = camera_zoom
-        self.position = position
-        self.dims_displayed = dims_displayed
-        self.dims_point = dims_point
-        self.viewbox = viewbox
+        converted = from_vispy_event(
+            event,
+            view_direction=view_direction,
+            up_direction=up_direction,
+            camera_zoom=camera_zoom,
+            position=position,
+            dims_displayed=dims_displayed,
+            dims_point=dims_point,
+            viewbox=viewbox,
+        )
+        self.__dict__.update(converted.__dict__)

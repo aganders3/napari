@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     import numpy.typing as npt
     from vispy.app.canvas import MouseEvent
 
-    from napari._vispy.mouse_event import NapariMouseEvent
     from napari.layers.shapes.shapes import Shapes
+    from napari.utils._mouse_event import MouseEvent as NapariMouseEvent
 
 
 def highlight(layer: Shapes, event: MouseEvent) -> None:

@@ -26,7 +26,7 @@ def make(ndisplay=2, orientation=ORIENTATIONS[0], **camera_kwargs):
 
 
 def world_2d(ctrl, pos):
-    return ctrl._view_to_world_2d(
+    return ctrl._gestures[2]._view_to_world(
         np.asarray(pos, float), np.asarray(SIZE, float)
     )
 
@@ -173,3 +173,15 @@ def test_3d_wheel_zoom():
     camera, ctrl = make(3)
     ctrl.mouse_wheel((0, 0), (0, 2), view_size=SIZE)
     np.testing.assert_allclose(camera.zoom, 2 * 1.1**2)
+
+
+def test_ndisplay_change_mid_drag_ends_the_drag():
+    camera, ctrl = make(2)
+    dims = ctrl.dims
+    ctrl.mouse_press((100, 100), 1, view_size=SIZE)
+    ctrl.mouse_move((120, 100), {1}, view_size=SIZE)
+    dims.ndisplay = 3
+    before = camera.model_dump()
+    assert not ctrl.mouse_move((200, 150), {1}, view_size=SIZE)
+    assert not ctrl.mouse_move((220, 150), {1}, view_size=SIZE)
+    assert camera.model_dump() == before

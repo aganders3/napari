@@ -26,7 +26,7 @@ This module is private while the API settles.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
@@ -153,8 +153,38 @@ def _modifier_names(modifiers: Collection[object]) -> set[str]:
     return {str(getattr(m, 'name', m)).lower() for m in modifiers}
 
 
+class _Gestures(Protocol):
+    """Gestures for one display mode. The controller picks one per event."""
+
+    def begin(self) -> None:
+        """Forget per-drag state; called when a drag starts or ends."""
+
+    def drag(
+        self,
+        press: np.ndarray,
+        last: np.ndarray,
+        pos: np.ndarray,
+        buttons: set[int],
+        mods: set[str],
+        size: np.ndarray,
+    ) -> bool:
+        """Apply one drag step. Return True if the camera changed."""
+
+    def wheel(self, pos: np.ndarray, dy: float, size: np.ndarray) -> None:
+        """Zoom by ``dy`` wheel steps at ``pos``."""
+
+    def pinch(self, pos: np.ndarray, factor: float, size: np.ndarray) -> None:
+        """Multiply zoom by ``factor`` at ``pos``."""
+
+
 class CameraController:
     """Apply pointer gestures to a camera model.
+
+    Tracks the press and previous positions, applies the camera's
+    ``mouse_pan`` / ``mouse_zoom`` toggles, and hands each event to the
+    gestures for the current display mode: :class:`_PanZoomGestures` in 2D
+    (like VisPy's ``PanZoomCamera``) and :class:`_ArcballGestures` in 3D
+    (like ``ArcballCamera``).
 
     Parameters
     ----------
@@ -175,22 +205,18 @@ class CameraController:
     def __init__(self, camera: Camera, dims: Dims) -> None:
         self.camera = camera
         self.dims = dims
+        self._gestures: dict[int, _Gestures] = {
+            2: _PanZoomGestures(camera),
+            3: _ArcballGestures(camera),
+        }
         self._press_pos: np.ndarray | None = None
         self._last_pos: np.ndarray | None = None
-        # gesture start values, captured on the first move of a drag
-        self._start_zoom: float | None = None
-        self._start_fov: float | None = None
-        self._start_center: np.ndarray | None = None
-        self._pan_quat: np.ndarray | None = None
-        self._rotate_last: np.ndarray | None = None
-        # arcball quaternion accumulated during a rotation drag, and the
-        # angles we last wrote, so external changes mid-drag are picked up
-        self._quat: np.ndarray | None = None
-        self._quat_angles: tuple[float, float, float] | None = None
+        self._drag_gestures: _Gestures | None = None
 
-    # ------------------------------------------------------------------
-    # events
-    # ------------------------------------------------------------------
+    @property
+    def _current(self) -> _Gestures:
+        return self._gestures[3 if self.dims.ndisplay == 3 else 2]
+
     def mouse_press(
         self,
         pos: Sequence[float],
@@ -202,7 +228,8 @@ class CameraController:
         """Start a drag. Returns True if a camera drag may follow."""
         self._press_pos = _vec2(pos)
         self._last_pos = self._press_pos
-        self._reset_gesture()
+        self._drag_gestures = self._current
+        self._drag_gestures.begin()
         return self.camera.mouse_pan
 
     def mouse_move(
@@ -214,21 +241,26 @@ class CameraController:
         view_size: Sequence[float],
     ) -> bool:
         """Continue a drag started by :meth:`mouse_press`."""
-        if self._press_pos is None:
+        if self._press_pos is None or self._drag_gestures is None:
             return False
         p2 = _vec2(pos)
-        p_last = self._last_pos if self._last_pos is not None else p2
+        last = self._last_pos if self._last_pos is not None else p2
         self._last_pos = p2
-        if not self.camera.mouse_pan:
+        if self._drag_gestures is not self._current:
+            # ndisplay changed mid-drag: end the drag
+            self.mouse_release()
             return False
-        buttons = set(buttons)
-        mods = _modifier_names(modifiers)
         size = _vec2(view_size)
-        if np.any(size <= 0):
+        if not self.camera.mouse_pan or np.any(size <= 0):
             return False
-        if self.dims.ndisplay == 2:
-            return self._drag_2d(p_last, p2, buttons, mods, size)
-        return self._drag_3d(p2, buttons, mods, size)
+        return self._drag_gestures.drag(
+            self._press_pos,
+            last,
+            p2,
+            set(buttons),
+            _modifier_names(modifiers),
+            size,
+        )
 
     def mouse_release(
         self,
@@ -240,19 +272,12 @@ class CameraController:
     ) -> bool:
         """End the current drag."""
         dragging = self._press_pos is not None
+        if self._drag_gestures is not None:
+            self._drag_gestures.begin()
         self._press_pos = None
         self._last_pos = None
-        self._reset_gesture()
+        self._drag_gestures = None
         return dragging and self.camera.mouse_pan
-
-    def _reset_gesture(self) -> None:
-        self._start_zoom = None
-        self._start_fov = None
-        self._start_center = None
-        self._pan_quat = None
-        self._rotate_last = None
-        self._quat = None
-        self._quat_angles = None
 
     def mouse_wheel(
         self,
@@ -264,12 +289,7 @@ class CameraController:
         """Zoom by a wheel step. ``delta`` is ``(dx, dy)`` in wheel steps."""
         if not self.camera.mouse_zoom:
             return False
-        dy = float(delta[1])
-        if self.dims.ndisplay == 2:
-            factor = (1 + ZOOM_FACTOR) ** (30 * dy)
-            self._zoom_about_2d(factor, _vec2(pos), _vec2(view_size))
-        else:
-            self.camera.zoom = self.camera.zoom * WHEEL_ZOOM_3D**dy
+        self._current.wheel(_vec2(pos), float(delta[1]), _vec2(view_size))
         return True
 
     def pinch(
@@ -283,16 +303,50 @@ class CameraController:
         if not self.camera.mouse_zoom:
             return False
         factor = 1.0 / (1.0 - float(scale))
-        if self.dims.ndisplay == 2:
-            self._zoom_about_2d(factor, _vec2(pos), _vec2(view_size))
-        else:
-            self.camera.zoom = self.camera.zoom * factor
+        self._current.pinch(_vec2(pos), factor, _vec2(view_size))
         return True
 
-    # ------------------------------------------------------------------
-    # 2D
-    # ------------------------------------------------------------------
-    def _flips_2d(self) -> np.ndarray:
+
+class _PanZoomGestures:
+    """2D: left drag pans, right drag zooms about the press point, wheel and
+    pinch zoom about the cursor."""
+
+    def __init__(self, camera: Camera) -> None:
+        self.camera = camera
+
+    def begin(self) -> None:
+        pass
+
+    def drag(
+        self,
+        press: np.ndarray,
+        last: np.ndarray,
+        pos: np.ndarray,
+        buttons: set[int],
+        mods: set[str],
+        size: np.ndarray,
+    ) -> bool:
+        if mods:
+            return False
+        if LEFT in buttons:
+            delta = self._view_to_world(last, size) - self._view_to_world(
+                pos, size
+            )
+            self._set_center(np.asarray(self.camera.center[-2:]) + delta)
+            return True
+        if RIGHT in buttons:
+            factor = (1 + ZOOM_FACTOR) ** (last[1] - pos[1])
+            self._zoom_about(factor, press, size)
+            return True
+        return False
+
+    def wheel(self, pos: np.ndarray, dy: float, size: np.ndarray) -> None:
+        self._zoom_about((1 + ZOOM_FACTOR) ** (30 * dy), pos, size)
+
+    def pinch(self, pos: np.ndarray, factor: float, size: np.ndarray) -> None:
+        self._zoom_about(factor, pos, size)
+
+    def _flips(self) -> np.ndarray:
         vertical, horizontal = self.camera.orientation2d
         return np.array(
             [
@@ -301,77 +355,65 @@ class CameraController:
             ]
         )
 
-    def _view_to_world_2d(
-        self, pos: np.ndarray, view_size: np.ndarray
-    ) -> np.ndarray:
+    def _view_to_world(self, pos: np.ndarray, size: np.ndarray) -> np.ndarray:
         """Map an (x, y) view position to displayed (row, col) world coords."""
         yx = pos[1::-1]
-        half_hw = view_size[1::-1] / 2
-        return (
-            yx - half_hw
-        ) * self._flips_2d() / self.camera.zoom + np.asarray(
+        half_hw = size[1::-1] / 2
+        return (yx - half_hw) * self._flips() / self.camera.zoom + np.asarray(
             self.camera.center[-2:]
         )
 
-    def _set_center_2d(self, center_yx: np.ndarray) -> None:
+    def _set_center(self, center_yx: np.ndarray) -> None:
         self.camera.center = (
             self.camera.center[0],
             float(center_yx[0]),
             float(center_yx[1]),
         )
 
-    def _zoom_about_2d(
-        self,
-        factor: float,
-        pos: np.ndarray,
-        view_size: np.ndarray,
+    def _zoom_about(
+        self, factor: float, pos: np.ndarray, size: np.ndarray
     ) -> None:
         """Multiply zoom by ``factor`` keeping the world point at ``pos`` fixed."""
-        anchor = self._view_to_world_2d(pos, view_size)
+        anchor = self._view_to_world(pos, size)
         center = np.asarray(self.camera.center[-2:])
-        self._set_center_2d(anchor + (center - anchor) / factor)
+        self._set_center(anchor + (center - anchor) / factor)
         self.camera.zoom = self.camera.zoom * factor
 
-    def _drag_2d(
-        self,
-        p1: np.ndarray,
-        p2: np.ndarray,
-        buttons: set[int],
-        mods: set[str],
-        size: np.ndarray,
-    ) -> bool:
-        if mods:
-            return False
-        if LEFT in buttons:
-            delta = self._view_to_world_2d(p1, size) - self._view_to_world_2d(
-                p2, size
-            )
-            self._set_center_2d(np.asarray(self.camera.center[-2:]) + delta)
-            return True
-        if RIGHT in buttons:
-            assert self._press_pos is not None
-            factor = (1 + ZOOM_FACTOR) ** (p1[1] - p2[1])
-            self._zoom_about_2d(factor, self._press_pos, size)
-            return True
-        return False
 
-    # ------------------------------------------------------------------
-    # 3D
-    # ------------------------------------------------------------------
-    def _drag_3d(
+class _ArcballGestures:
+    """3D: left drag rotates, right drag zooms, shift + left drag pans,
+    shift + right drag changes the field of view, wheel and pinch zoom."""
+
+    def __init__(self, camera: Camera) -> None:
+        self.camera = camera
+        self.begin()
+
+    def begin(self) -> None:
+        # values captured on the first move of a drag
+        self._start_zoom: float | None = None
+        self._start_fov: float | None = None
+        self._start_center: np.ndarray | None = None
+        self._pan_quat: np.ndarray | None = None
+        self._rotate_last: np.ndarray | None = None
+        # quaternion accumulated during a rotation drag, and the angles we
+        # last wrote, so external changes mid-drag are picked up
+        self._quat: np.ndarray | None = None
+        self._quat_angles: tuple[float, float, float] | None = None
+
+    def drag(
         self,
-        p2: np.ndarray,
+        press: np.ndarray,
+        last: np.ndarray,
+        pos: np.ndarray,
         buttons: set[int],
         mods: set[str],
         size: np.ndarray,
     ) -> bool:
-        assert self._press_pos is not None
         if LEFT in buttons and RIGHT in buttons:
             return False
-        p1 = self._press_pos
-        d = p2 - p1
+        d = pos - press
         if LEFT in buttons and not mods:
-            self._rotate(p2, size)
+            self._rotate(pos, size)
             return True
         if RIGHT in buttons and not mods:
             if self._start_zoom is None:
@@ -379,7 +421,7 @@ class CameraController:
             self.camera.zoom = self._start_zoom / (1 + ZOOM_FACTOR) ** d[1]
             return True
         if LEFT in buttons and 'shift' in mods:
-            self._pan_3d(p1, p2, size)
+            self._pan(press, pos, size)
             return True
         if RIGHT in buttons and 'shift' in mods:
             if self._start_fov is None:
@@ -388,6 +430,12 @@ class CameraController:
             self.camera.perspective = min(180.0, max(0.0, fov))
             return True
         return False
+
+    def wheel(self, pos: np.ndarray, dy: float, size: np.ndarray) -> None:
+        self.camera.zoom = self.camera.zoom * WHEEL_ZOOM_3D**dy
+
+    def pinch(self, pos: np.ndarray, factor: float, size: np.ndarray) -> None:
+        self.camera.zoom = self.camera.zoom * factor
 
     def _current_quat(self) -> np.ndarray:
         angles = tuple(self.camera.angles)
@@ -405,14 +453,11 @@ class CameraController:
         )
         self._rotate_last = p2
         self._quat = q
-        angles = arcball_quat_to_angles(q, self.camera.orientation)
-        self.camera.angles = angles
+        self.camera.angles = arcball_quat_to_angles(q, self.camera.orientation)
         # read back: the model may normalise the stored angles
         self._quat_angles = tuple(self.camera.angles)
 
-    def _pan_3d(
-        self, p1: np.ndarray, p2: np.ndarray, size: np.ndarray
-    ) -> None:
+    def _pan(self, p1: np.ndarray, p2: np.ndarray, size: np.ndarray) -> None:
         from scipy.spatial.transform import Rotation
 
         if self._start_center is None or self._pan_quat is None:

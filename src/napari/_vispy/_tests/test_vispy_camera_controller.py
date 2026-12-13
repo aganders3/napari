@@ -209,3 +209,23 @@ def test_grid_wheel_zooms_about_cursor_in_its_viewbox(harness):
     )
     assert harness.camera.zoom > 3
     np.testing.assert_allclose(world(), anchor)
+
+
+@pytest.mark.parametrize('ndisplay', [2, 3])
+def test_trackpad_pinch_zooms(harness, ndisplay):
+    """VisPy's Qt backend delivers pinch as a 'gesture_zoom' touch event."""
+    harness.prepare(ndisplay, ORIENTATIONS[0])
+    viewer = harness.viewer
+    pos = np.array([120.0, 300.0])
+
+    def world():
+        return viewer.canvas_to_world(tuple(pos[::-1]))
+
+    anchor = world()
+    events = harness.canvas._scene_canvas.events
+    events.touch(type='gesture_begin', pos=pos, modifiers=())
+    events.touch(type='gesture_zoom', pos=pos, scale=0.1, modifiers=())
+    events.touch(type='gesture_end', pos=pos, modifiers=())
+    np.testing.assert_allclose(harness.camera.zoom, 3 / 0.9)
+    if ndisplay == 2:
+        np.testing.assert_allclose(world(), anchor)

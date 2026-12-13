@@ -267,12 +267,11 @@ class VispyCanvas:
             'mouse_move',
             'mouse_release',
             'mouse_wheel',
-            'gesture_zoom',
+            'touch',  # trackpad gestures arrive as touch events
         ):
-            # not every VisPy version or backend has gesture events
-            emitter = getattr(self._scene_canvas.events, event_type, None)
-            if emitter is not None:
-                emitter.connect(self._on_camera_mouse_event, position='last')
+            getattr(self._scene_canvas.events, event_type).connect(
+                self._on_camera_mouse_event, position='last'
+            )
         self._scene_canvas.events.resize.connect(self._on_vispy_size_change)
         self._scene_canvas.events.draw.connect(self.on_draw, position='last')
         self.viewer.cursor.events.style.connect(self._on_cursor)
@@ -692,7 +691,10 @@ class VispyCanvas:
             return
         if event.type == 'mouse_wheel' and len(event.modifiers) > 0:
             return
-        anchor = event.press_event if event.press_event is not None else event
+        if event.type.startswith('gesture_') and event.type != 'gesture_zoom':
+            return  # touch events also carry gesture_begin/end/rotate
+        press_event = getattr(event, 'press_event', None)
+        anchor = press_event if press_event is not None else event
         view = self._get_viewbox_at(anchor.pos)[0]
         if view is None:
             return

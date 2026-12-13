@@ -6,7 +6,7 @@ from vispy.scene import ViewBox
 from vispy.util.quaternion import Quaternion
 
 from napari._vispy.camera import (
-    MouseToggledArcballCamera,
+    ModelDrivenArcballCamera,
     _get_vispy_flipped_axes,
     napari_angles_to_vispy_quat,
 )
@@ -23,8 +23,8 @@ class _AxesScene(ViewBox):
     def __init__(self, font_info: FontInfo) -> None:
         self.axes = Axes(font_info=font_info)
         super().__init__(bgcolor='transparent', border_width=0)
-        # MouseToggledPanZoomCamera fixes backspace resetting the view
-        self.camera = MouseToggledArcballCamera(fov=0, interactive=False)
+        # ModelDrivenPanZoomCamera fixes backspace resetting the view
+        self.camera = ModelDrivenArcballCamera(fov=0, interactive=False)
         self.axes.parent = self.scene
         self.interactive = False
 

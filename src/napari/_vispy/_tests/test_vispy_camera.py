@@ -62,38 +62,6 @@ def test_vispy_camera_update_from_model(make_napari_viewer):
     np.testing.assert_almost_equal(viewer.scene.camera.zoom, vispy_camera.zoom)
 
 
-def test_camera_model_update_from_vispy(make_napari_viewer):
-    """Test camera model updates from vispy in 2D."""
-    viewer = make_napari_viewer()
-    vispy_camera = viewer.window._qt_viewer.canvas.camera
-
-    np.random.seed(0)
-    data = np.random.random((11, 11, 11))
-    viewer.add_image(data)
-
-    # Test default values camera values are used and vispy camera has been
-    # updated
-    assert viewer.dims.ndisplay == 2
-
-    vispy_camera.on_draw(None)  # required for proper initialization
-    # Update vispy camera center and zoom
-    vispy_camera.center = (11, 12)
-    assert vispy_camera.center == (0, 11, 12)
-    vispy_camera.zoom = 4
-    vispy_camera.on_draw(None)
-
-    np.testing.assert_almost_equal(viewer.scene.camera.angles, (0, 0, 0))
-    np.testing.assert_almost_equal(viewer.scene.camera.center, (0, 11, 12))
-    np.testing.assert_almost_equal(viewer.scene.camera.zoom, 4)
-    np.testing.assert_almost_equal(
-        viewer.scene.camera.angles, vispy_camera.angles
-    )
-    np.testing.assert_almost_equal(
-        viewer.scene.camera.center, vispy_camera.center
-    )
-    np.testing.assert_almost_equal(viewer.scene.camera.zoom, vispy_camera.zoom)
-
-
 def test_3D_camera(make_napari_viewer):
     """Test vispy camera creation in 3D."""
     viewer = make_napari_viewer()
@@ -132,36 +100,6 @@ def test_vispy_camera_update_from_model_3D(make_napari_viewer):
     viewer.scene.camera.angles = (24, 12, -19)
     viewer.scene.camera.center = (11, 12, 15)
     viewer.scene.camera.zoom = 4
-
-    np.testing.assert_almost_equal(viewer.scene.camera.angles, (24, 12, -19))
-    np.testing.assert_almost_equal(viewer.scene.camera.center, (11, 12, 15))
-    np.testing.assert_almost_equal(viewer.scene.camera.zoom, 4)
-    np.testing.assert_almost_equal(
-        viewer.scene.camera.angles, vispy_camera.angles
-    )
-    np.testing.assert_almost_equal(
-        viewer.scene.camera.center, vispy_camera.center
-    )
-    np.testing.assert_almost_equal(viewer.scene.camera.zoom, vispy_camera.zoom)
-
-
-def test_camera_model_update_from_vispy_3D(make_napari_viewer):
-    """Test camera model updates from vispy in 3D."""
-    viewer = make_napari_viewer()
-    vispy_camera = viewer.window._qt_viewer.canvas.camera
-
-    np.random.seed(0)
-    data = np.random.random((11, 11, 11))
-    viewer.add_image(data)
-
-    viewer.dims.ndisplay = 3
-
-    vispy_camera.on_draw(None)  # required for proper initialization
-    # Update vispy camera angles, center, and zoom
-    viewer.scene.camera.angles = (24, 12, -19)
-    vispy_camera.center = (11, 12, 15)
-    vispy_camera.zoom = 4
-    vispy_camera.on_draw(None)
 
     np.testing.assert_almost_equal(viewer.scene.camera.angles, (24, 12, -19))
     np.testing.assert_almost_equal(viewer.scene.camera.center, (11, 12, 15))
@@ -366,3 +304,16 @@ def test_vispy_quat_roundtrip(qapp, orientation, angles):
     view, up = view_and_up_directions_from_angles(angles, orientation)
     assert np.allclose(view_recovered, view)
     assert np.allclose(up_recovered, up)
+
+
+def test_deprecated_mouse_toggled_camera_helpers():
+    """Kept working, with a warning, for downstream code such as napari-plot."""
+    from vispy.scene import PanZoomCamera
+
+    from napari._vispy import camera as camera_module
+
+    with pytest.warns(FutureWarning, match='add_mouse_pan_zoom_toggles'):
+        cls = camera_module.add_mouse_pan_zoom_toggles(PanZoomCamera)
+    assert cls().mouse_pan
+    with pytest.warns(FutureWarning, match='MouseToggledArcballCamera'):
+        assert camera_module.MouseToggledArcballCamera().mouse_zoom

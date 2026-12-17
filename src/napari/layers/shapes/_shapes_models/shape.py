@@ -51,6 +51,54 @@ def _is_orthogonal(transform: npt.NDArray) -> bool:
     return np.allclose(transform @ transform.T, np.eye(transform.shape[0]))
 
 
+def _segments(path: npt.NDArray, closed: bool) -> tuple[npt.NDArray, ...]:
+    """Start and end points of the segments of a path."""
+    if closed and len(path) > 2:
+        return path, np.roll(path, -1, axis=0)
+    return path[:-1], path[1:]
+
+
+def _point_segment_distance(point, a, b) -> npt.NDArray:
+    """Distance from a point to each segment a-b."""
+    e = b - a
+    ee = np.maximum(np.einsum('ij,ij->i', e, e), 1e-30)
+    t = np.clip(np.einsum('ij,ij->i', point - a, e) / ee, 0, 1)
+    return np.linalg.norm(point - a - t[:, None] * e, axis=1)
+
+
+def _ray_segment_distance(position, direction, a, b):
+    """Distance from a ray to each segment a-b, and the ray parameter of
+    the closest point (direction: unit vector)."""
+    e = b - a
+    w0 = position - a
+    ee = np.einsum('ij,ij->i', e, e)
+    re = e @ direction
+    den = ee - re * re
+    s = np.where(
+        den > 1e-12 * np.maximum(ee, 1e-30),
+        (np.einsum('ij,ij->i', e, w0) - re * (w0 @ direction))
+        / np.where(den > 0, den, 1),
+        0.0,
+    )
+    s = np.clip(s, 0, 1)
+    q = a + s[:, None] * e
+    t = (q - position) @ direction
+    d = np.linalg.norm(position + t[:, None] * direction - q, axis=1)
+    return d, t
+
+
+def _inside_polygon(point, a, b) -> bool:
+    """Even-odd test of a 2D point against the edges a-b of a polygon."""
+    ay, by = a[:, 1], b[:, 1]
+    y = point[1]
+    crosses = (ay > y) != (by > y)
+    if not crosses.any():
+        return False
+    a, b = a[crosses], b[crosses]
+    x = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
+    return bool(np.count_nonzero(x > point[0]) % 2)
+
+
 class Shape(ABC):
     """Base class for a single shape
 
@@ -121,6 +169,12 @@ class Shape(ABC):
         Tx3 array of vertex indices that form the triangles for the shape edge
     _filled : bool
         Flag if array is filled or not.
+    _edge_path : np.ndarray
+        Nx(ndisplay) array of the vertices of the outline of the shape, as
+        drawn (e.g. sampled along an ellipse or a spline). The face of a
+        filled shape is the inside of its outline (even-odd rule).
+    _edge_closed : bool
+        Whether the outline is closed (from the last vertex to the first).
     """
 
     slice_key: np.ndarray[tuple[Literal[2], int], np.dtype[np.int64]]
@@ -149,6 +203,10 @@ class Shape(ABC):
             (0, self.ndisplay), dtype=np.float32
         )
         self._edge_triangles: TriangleArray = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+        self._edge_path: CoordinateArray = np.empty(
+            (0, self.ndisplay), dtype=np.float32
+        )
+        self._edge_closed = True
         self._box: BoxArray = np.empty((9, 2), dtype=np.float32)
 
         self._closed = False
@@ -650,6 +708,67 @@ class Shape(ABC):
     ) -> tuple[CoordinateArray, CoordinateArray, TriangleArray]:
         return bermuda.triangulate_path_edge(data, closed=closed)  # pyrefly: ignore[missing-attribute]
 
+    def _set_outline(self, data: CoordinateArray, closed: bool = True) -> None:
+        """Set the outline of the shape (the face is its inside, if filled)."""
+        self._edge_path = np.asarray(data)
+        self._edge_closed = closed
+
+    def _hit(self, coord: npt.NDArray) -> bool:
+        """Whether a displayed 2D point is on the shape (its face if it is
+        filled, or its edge)."""
+        path = self._edge_path
+        if len(path) < 2:
+            return False
+        coord = np.asarray(coord, dtype=float)
+        a, b = _segments(path, self._edge_closed)
+        if self._filled and self._edge_closed and _inside_polygon(coord, a, b):
+            return True
+        hw = 0.5 * self.edge_width
+        return bool(np.any(_point_segment_distance(coord, a, b) <= hw))
+
+    def _plane(self) -> tuple[npt.NDArray, npt.NDArray] | None:
+        """(point, unit normal) of the plane of a displayed 3D outline, or
+        None if it is not planar (or degenerate)."""
+        path = np.asarray(self._edge_path, dtype=float)
+        if len(path) < 3:
+            return None
+        center = path.mean(axis=0)
+        _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
+        if sv[1] <= 1e-9 * max(sv[0], 1e-30):
+            return None  # collinear
+        if sv[2] > 1e-5 * sv[0]:
+            return None
+        return center, vt[2]
+
+    def _intersect_ray(
+        self, position: npt.NDArray, direction: npt.NDArray
+    ) -> float | None:
+        """Ray parameter (along the unit direction) of the first point of
+        the displayed 3D shape hit by the ray, or None."""
+        path = np.asarray(self._edge_path, dtype=float)
+        if len(path) < 2:
+            return None
+        best = None
+        plane = self._plane() if self._filled and self._edge_closed else None
+        if plane is not None:
+            point, normal = plane
+            dn = direction @ normal
+            if abs(dn) > 1e-12:
+                t = (point - position) @ normal / dn
+                hit = position + t * direction
+                # in the plane: drop its most normal axis
+                keep = np.delete(np.arange(3), np.argmax(np.abs(normal)))
+                a, b = _segments(path, True)
+                if _inside_polygon(hit[keep], a[:, keep], b[:, keep]):
+                    best = t
+        a, b = _segments(path, self._edge_closed)
+        d, t = _ray_segment_distance(position, direction, a, b)
+        on = d <= 0.5 * self.edge_width
+        if on.any():
+            t_edge = float(t[on].min())
+            best = t_edge if best is None else min(best, t_edge)
+        return best
+
     def _all_triangles(
         self,
     ) -> np.ndarray[tuple[int, Literal[3], int], np.dtype[np.floating]]:
@@ -682,6 +801,11 @@ class Shape(ABC):
             self._data[:, self.dims_displayed] @ transform.T
         )
         self._face_vertices = self._face_vertices @ transform.T
+        # (an affine transform of the outline is the outline of the
+        # transformed shape)
+        self._edge_path = (self._edge_path @ transform.T).astype(
+            self._edge_path.dtype
+        )
         self.__dict__.pop('data_displayed', None)  # clear cache
         if _is_orthogonal(transform):
             # Rotations and reflections preserve lengths and angles, so the
@@ -719,6 +843,9 @@ class Shape(ABC):
 
         self._face_vertices = self._face_vertices + shift
         self._edge_vertices = self._edge_vertices + shift
+        self._edge_path = (self._edge_path + shift).astype(
+            self._edge_path.dtype
+        )
         self._box = self._box + shift
         self._data[:, self.dims_displayed] = self.data_displayed + shift
         self._bounding_box[:, self.dims_displayed] = (

@@ -2906,20 +2906,20 @@ def test_outline_not_drawn_off_slice():
     layer._slice_dims(on_slice)
     layer.selected_data = {0}
     layer._value = (None, None)
-    assert layer._outline_shapes()[0] is not None  # selection path
+    assert layer._outline_shapes()  # selection path
     layer.selected_data = set()
     layer._value = (0, None)
-    assert layer._outline_shapes()[0] is not None  # hover-only path
+    assert layer._outline_shapes()  # hover-only path
 
     # Stepping to an adjacent slice hides the face; neither path may outline.
     layer._slice_dims(off_slice)
     assert not layer._data_view._displayed[0]
     layer.selected_data = {0}
     layer._value = (None, None)
-    assert layer._outline_shapes() == (None, None)  # selection path
+    assert layer._outline_shapes() is None  # selection path
     layer.selected_data = set()
     layer._value = (0, None)
-    assert layer._outline_shapes() == (None, None)  # hover-only path
+    assert layer._outline_shapes() is None  # hover-only path
 
 
 @pytest.mark.parametrize(

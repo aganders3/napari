@@ -81,6 +81,7 @@ class Rectangle(Shape):
         # Add four boundary lines and then two triangles for each
         self._clean_cache()
         data_displayed = self.data_displayed
+        self._set_outline(data_displayed)
         self._set_meshes(data_displayed, face=False)
         self._face_vertices = data_displayed
         self._face_triangles = np.array([[0, 1, 2], [0, 2, 3]])

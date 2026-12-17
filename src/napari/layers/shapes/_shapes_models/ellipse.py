@@ -91,6 +91,9 @@ class Ellipse(Shape):
         # Build boundary vertices with num_segments
         self._clean_cache()
         vertices, triangles = triangulate_ellipse(self.data_displayed)
+        # (the first vertex is the center, the last one repeats the first
+        # vertex of the outline)
+        self._set_outline(vertices[1:-1])
         self._set_meshes(vertices[1:-1], face=False)
         self._face_vertices = vertices
         self._face_triangles = triangles
@@ -115,6 +118,9 @@ class Ellipse(Shape):
             self._data[:, self.dims_displayed] @ transform.T
         )
         self._face_vertices = self._face_vertices @ transform.T
+        self._edge_path = (self._edge_path @ transform.T).astype(
+            self._edge_path.dtype
+        )
 
         points = self._face_vertices[1:-1]
 

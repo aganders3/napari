@@ -117,8 +117,7 @@ def test_hover_highlight_cleared_on_scrolling():
     assert layer._value == (None, None)
 
     # Outline highlight should NOT be visible on slice 1
-    outline_vertices, _ = layer._outline_shapes()
-    assert outline_vertices is None or outline_vertices.shape[0] == 0
+    assert not layer._outline_shapes()
 
 
 def test_interaction_box_tracks_current_slice_multiselect():

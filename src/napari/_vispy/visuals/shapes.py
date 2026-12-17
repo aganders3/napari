@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vispy.scene.visuals import Compound, Line, Markers, Mesh
+from vispy.scene.visuals import Compound, Markers, Mesh, ProjectedLine
 
 from napari._vispy.visuals.clipping_planes_mixin import ClippingPlanesMixin
 from napari._vispy.visuals.text import Text
@@ -18,8 +18,8 @@ class ShapesVisual(ClippingPlanesMixin, Compound):
 
     Components:
         - Mesh for shape faces (vispy.MeshVisual)
-        - Mesh for highlights (vispy.MeshVisual)
-        - Lines for highlights (vispy.LineVisual)
+        - Lines for highlights of shape outlines (vispy.ProjectedLineVisual)
+        - Lines for highlights (vispy.ProjectedLineVisual)
         - Vertices for highlights (vispy.MarkersVisual)
         - Text labels (vispy.TextVisual)
     """
@@ -28,8 +28,8 @@ class ShapesVisual(ClippingPlanesMixin, Compound):
         super().__init__(
             [
                 Mesh(),
-                Mesh(),
-                Line(antialias=True),
+                ProjectedLine(),
+                ProjectedLine(),
                 Markers(),
                 Text(font_info=font_info),
             ],
@@ -42,12 +42,12 @@ class ShapesVisual(ClippingPlanesMixin, Compound):
         return self._subvisuals[0]
 
     @property
-    def shape_highlights(self) -> Mesh:
-        """Mesh for shape highlights"""
+    def shape_highlights(self) -> ProjectedLine:
+        """Lines for highlights of shape outlines"""
         return self._subvisuals[1]
 
     @property
-    def highlight_lines(self) -> Line:
+    def highlight_lines(self) -> ProjectedLine:
         """Lines for shape highlights"""
         return self._subvisuals[2]
 

@@ -119,11 +119,16 @@ def test_shape_list_outline():
 
     # Check passing an int
     outline_by_index = shape_list.outline(0)
-    assert isinstance(outline_by_index, tuple)
+    assert isinstance(outline_by_index, list)
+    # (a closed outline: the first vertex again at the end)
+    npt.assert_array_equal(
+        outline_by_index[0],
+        np.concatenate([shape._edge_path, shape._edge_path[:1]]),
+    )
 
     # Check passing a list
     outline_by_index_list = shape_list.outline([0])
-    assert isinstance(outline_by_index_list, tuple)
+    assert isinstance(outline_by_index_list, list)
 
     # Check return value for `int` and `list` are the same
     for value_by_idx, value_by_idx_list in zip(
@@ -133,7 +138,7 @@ def test_shape_list_outline():
 
     # Check passing a `numpy.int_` (`numpy.int32/64` depending on platform)
     outline_by_index_np = shape_list.outline(np.int_(0))
-    assert isinstance(outline_by_index_np, tuple)
+    assert isinstance(outline_by_index_np, list)
 
     # Check return value for `int` and `numpy.int_` are the same
     for value_by_idx, value_by_idx_np in zip(
@@ -148,10 +153,9 @@ def test_shape_list_outline_two_shapes():
     shape_list = ShapeList()
     shape_list.add([shape1, shape2])
 
-    # check if the outline contains triangle with vertex of number 16
-
-    triangles = shape_list.outline([0, 1])[2]
-    assert np.any(triangles == 16)
+    paths = shape_list.outline([0, 1])
+    assert len(paths) == 2
+    npt.assert_array_equal(paths[1][:4], shape2._edge_path)
 
 
 def test_nD_shapes():
@@ -661,3 +665,73 @@ def test_mesh_consistent_after_vertex_count_change():
 
     assert shape_list.shapes[0].vertices_count > vertices_count_before
     _assert_mesh_matches_shapes(shape_list)
+
+
+def test_inside_polygon_with_hole():
+    """Picking follows the even-odd rule: the hole is not the shape."""
+    shape_list = ShapeList([Polygon(POLYGON_WITH_HOLE)])
+    shape_list.shapes[0].edge_width = 0.1
+    assert shape_list.inside((1, 1)) == 0
+    assert shape_list.inside((7.5, 7.5)) is None  # in the hole
+    assert shape_list.inside((20, 20)) is None
+
+
+def test_inside_edge_and_path():
+    """Edges are picked within half their width, paths only there."""
+    path = Path(np.array([[0, 0], [10, 0], [10, 10]]), edge_width=2)
+    shape_list = ShapeList([path])
+    assert shape_list.inside((0.9, 5)) is None
+    assert shape_list.inside((0.9, 0.5)) == 0
+    assert shape_list.inside((9.5, 5)) == 0
+    assert shape_list.inside((5, 5)) is None  # not filled
+
+
+def test_inside_top_shape_first():
+    shape_list = _four_rectangles()
+    # shapes 0 and 1 are the same square: the last one is on top
+    assert shape_list.inside((5, 5)) == 1
+    shape_list.update_z_index(0, 1)
+    assert shape_list.inside((5, 5)) == 0
+
+
+def test_shapes_in_box():
+    shape_list = ShapeList(
+        [
+            Polygon(POLYGON_WITH_HOLE),
+            Path(np.array([[20, 0], [30, 10]])),
+        ]
+    )
+    # the box is in the hole: it touches no shape
+    assert shape_list.shapes_in_box(np.array([[7, 7], [8, 8]])) == []
+    # inside the face
+    assert shape_list.shapes_in_box(np.array([[0.5, 0.5], [1, 1]])) == [0]
+    # crossing the path (no vertex in the box)
+    assert shape_list.shapes_in_box(np.array([[24, 0], [26, 10]])) == [1]
+    assert shape_list.shapes_in_box(np.array([[24, 8], [26, 10]])) == []
+
+
+def test_inside_3d():
+    """Rays hit the face of planar shapes, and their edges."""
+    square = np.array([[0, 0, 0], [0, 10, 0], [0, 10, 10], [0, 0, 10]])
+    shape_list = ShapeList(
+        [
+            Polygon(square, ndisplay=3),
+            Polygon(square + [5, 0, 0], ndisplay=3),
+        ],
+        ndisplay=3,
+    )
+    # along the first axis, from below: the first shape is hit first
+    index, point = shape_list._inside_3d(
+        np.array([-10, 5, 5]), np.array([1, 0, 0])
+    )
+    assert index == 0
+    npt.assert_allclose(point, [0, 5, 5])
+    index, point = shape_list._inside_3d(
+        np.array([10, 5, 5]), np.array([-1, 0, 0])
+    )
+    assert index == 1
+    npt.assert_allclose(point, [5, 5, 5])
+    # missing both
+    assert shape_list._inside_3d(
+        np.array([-10, 20, 5]), np.array([1, 0, 0])
+    ) == (None, None)

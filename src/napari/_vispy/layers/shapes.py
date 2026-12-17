@@ -95,22 +95,19 @@ class VispyShapesLayer(VispyBaseLayer):
             settings.appearance.highlight.highlight_color  # pyrefly: ignore [bad-assignment]
         )
 
-        # Compute the vertices and faces of any shape outlines
-        vertices, faces = self.layer._outline_shapes()
-
-        has_outline = (
-            vertices is not None and len(vertices) > 0 and len(faces) > 0  # pyrefly: ignore [bad-argument-type]
-        )
-
-        if not has_outline:
-            vertices = np.zeros((3, self.layer._slice_input.ndisplay))
-            faces = np.array([[0, 1, 2]])
-
-        self.node.shape_highlights.set_data(
-            vertices=vertices,
-            faces=faces,
-            color=self.layer._highlight_color,
-        )
+        # Outlines of the selected and hovered shapes
+        paths = self.layer._outline_shapes()
+        has_outline = bool(paths)
+        if has_outline:
+            lengths = np.array([len(p) for p in paths])
+            connect = np.ones(int(lengths.sum()), dtype=bool)
+            connect[np.cumsum(lengths) - 1] = False
+            self.node.shape_highlights.set_data(
+                pos=np.concatenate(paths),
+                connect=connect,
+                color=self.layer._highlight_color,
+                width=self.layer._highlight_width,
+            )
         self.node.shape_highlights.visible = has_outline
 
         # Compute the location and properties of the vertices and box that

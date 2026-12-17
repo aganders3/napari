@@ -576,9 +576,7 @@ class Shapes(Layer):
         self._drag_box_stored = None
         self._is_creating = False
         self._clipboard: dict[str, Shapes] = {}
-        self._outlines_cache: dict[
-            int | None, tuple[np.ndarray, np.ndarray, np.ndarray]
-        ] = {}
+        self._outlines_cache: dict[int | None, list[np.ndarray]] = {}
         self._selected_data.events.items_changed.connect(
             self._clean_outline_cache
         )
@@ -2552,11 +2550,9 @@ class Shapes(Layer):
 
         Returns
         -------
-        vertices : None | np.ndarray
-            Nx2 array of any vertices of outline or None
-        triangles : None | np.ndarray
-            Mx3 array of any indices of vertices for triangles of outline or
-            None
+        paths : None | list of np.ndarray
+            The vertices of the outline of each shape (in displayed order,
+            reversed: x, y(, z)), or None
         """
         # Only highlight selected shapes that are in view.
         selected_in_view = self._selected_data_in_view
@@ -2573,10 +2569,10 @@ class Shapes(Layer):
             if value in selected_in_view:
                 value = None
             if value is None and not selected_in_view:
-                return None, None
+                return None
 
             if value in self._outlines_cache:
-                centers, offsets, triangles = self._outlines_cache[value]
+                paths = self._outlines_cache[value]
             else:
                 if len(selected_in_view) > 0:
                     index = list(selected_in_view)
@@ -2586,21 +2582,12 @@ class Shapes(Layer):
                 else:
                     index = value
 
-                centers, offsets, triangles = self._data_view.outline(index)
-                self._outlines_cache[value] = (
-                    centers,
-                    offsets,
-                    triangles,
-                )
-            vertices = centers + (
-                self._normalized_scale_factor * self._highlight_width * offsets
-            )
-            vertices = vertices[:, ::-1]
+                paths = [p[:, ::-1] for p in self._data_view.outline(index)]
+                self._outlines_cache[value] = paths
         else:
-            vertices = None
-            triangles = None
+            paths = None
 
-        return vertices, triangles
+        return paths
 
     def _compute_vertices_and_box(self):
         """Compute location of highlight vertices and box for rendering.

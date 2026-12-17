@@ -114,8 +114,9 @@ def test_simplify_keeps_shape_endpoints():
 
 
 def _lists(rec):
-    """{cell: (entries by plane up, entries by plane down)}, each entry
-    (shape, inside, its segments), of a level of a _TileSet."""
+    """{cell: (entries by plane up, entries by plane down, planes, covering
+    shape)}, each entry (shape, inside, its segments, plane), of a level of
+    a _TileSet."""
     d = rec['data']
 
     def entries(first, count):
@@ -123,7 +124,7 @@ def _lists(rec):
         for e in d[first : first + count]:
             s0, n = int(e[1]), int(e[2])
             segs = tuple(map(tuple, d[s0 : s0 + n].round(4)))
-            out.append((abs(int(e[0])) - 1, bool(e[0] < 0), segs, int(e[3])))
+            out.append((abs(int(e[0])) - 1, bool(e[0] < 0), segs, float(e[3])))
         return out
 
     return {
@@ -131,6 +132,7 @@ def _lists(rec):
             entries(int(c[2]), int(c[3])),
             entries(int(c[4]), int(c[3])),
             (float(c[5]), float(c[6])),
+            int(c[7]),
         )
         for c in rec['cells']
     }
@@ -154,9 +156,9 @@ def test_stacked_planes_share_cells_and_survive_edits():
     tiles.set_data(paths, z=z, **args)
     tiles._use_level(None)
     rec = tiles._levels[None]
-    for _up, _down, (zlo, zhi) in _lists(rec).values():
+    for _up, _down, (zlo, zhi), _solid in _lists(rec).values():
         assert zlo <= zhi
-    for up, down, (zlo, zhi) in _lists(rec).values():
+    for up, down, (zlo, zhi), solid in _lists(rec).values():
         shapes_up = [e[0] for e in up]
         shapes_down = [e[0] for e in down]
         assert sorted(shapes_up) == sorted(shapes_down)
@@ -170,6 +172,10 @@ def test_stacked_planes_share_cells_and_survive_edits():
             assert same == sorted(same, reverse=True)
             assert same == [k for k in shapes_down if z[k] == zz]
         assert (zlo, zhi) == (z[shapes_up].min(), z[shapes_up].max())
+        assert [e[3] for e in up] == [z[k] for k in shapes_up]
+        # (covered: one plane, inside the top shape, no edges)
+        covered = zlo == zhi and up[0][1] and not up[0][2]
+        assert solid == (up[0][0] if covered else -1)
     # many edits (moves, and to other planes): compacts the texture
     base = list(paths)
     compactions = []
@@ -195,7 +201,7 @@ def test_stacked_planes_share_cells_and_survive_edits():
         tiles._z,
     )
     segs = np.round(out['segs'], 4)
-    shape, inside, s0, sn, stroked = out['ent']
+    shape, inside, s0, sn, ez = out['ent']
 
     def entries(first, count):
         return [
@@ -203,7 +209,7 @@ def test_stacked_planes_share_cells_and_survive_edits():
                 int(shape[e]),
                 bool(inside[e]),
                 tuple(map(tuple, segs[s0[e] : s0[e] + sn[e]])),
-                int(stroked[e]),
+                float(ez[e]),
             )
             for e in range(first, first + count)
         ]
@@ -213,8 +219,9 @@ def test_stacked_planes_share_cells_and_survive_edits():
             entries(f, c),
             entries(r, c),
             (float(lo), float(hi)),
+            int(solid),
         )
-        for i, j, f, c, r, lo, hi in zip(*out['cells'], strict=True)
+        for i, j, f, c, r, lo, hi, solid in zip(*out['cells'], strict=True)
     }
     assert _lists(rec) == built
 

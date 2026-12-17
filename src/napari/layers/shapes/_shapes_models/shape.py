@@ -28,6 +28,7 @@ from napari.layers.shapes.shape_types import (
     CoordinateArray,
     TriangleArray,
 )
+from napari.utils.shapes_renderer import ShapesRenderer
 from napari.utils.triangulation_backend import TriangulationBackend
 
 try:
@@ -44,6 +45,13 @@ except ImportError:
 
 
 TRIANGULATION_BACKEND = TriangulationBackend.pure_python
+# (see napari.utils.shapes_renderer)
+SHAPES_RENDERER = ShapesRenderer.mesh
+
+
+def _meshes_enabled() -> bool:
+    """Whether shapes are triangulated (only the mesh renderer needs it)."""
+    return ShapesRenderer.mesh == SHAPES_RENDERER
 
 
 def _is_orthogonal(transform: npt.NDArray) -> bool:
@@ -372,6 +380,10 @@ class Shape(ABC):
         self._edge_vertices = np.empty((0, ndim), dtype=np.float32)
         self._edge_offsets = np.empty((0, ndim), dtype=np.float32)
         self._edge_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+
+    def _set_empty_meshes(self) -> None:
+        self._set_empty_edge()
+        self._set_empty_face()
 
     def _set_empty_face(self) -> None:
         ndim = len(self.dims_displayed)
@@ -812,7 +824,7 @@ class Shape(ABC):
             # edge triangulation stays valid and only needs to be moved.
             self._edge_vertices = self._edge_vertices @ transform.T
             self._edge_offsets = self._edge_offsets @ transform.T
-        else:
+        elif _meshes_enabled():
             # Other transforms change the angles between segments, so the
             # edge joins need to be recomputed.
             points = self.data_displayed

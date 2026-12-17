@@ -5,6 +5,7 @@ from napari.layers.shapes._accelerated_triangulate_dispatch import (
 )
 from napari.layers.shapes._shapes_models.shape import (
     Shape,
+    _meshes_enabled,
     remove_path_duplicates,
 )
 
@@ -124,7 +125,10 @@ class PolygonBase(Shape):
 
         # For path connect every all data
         self._set_outline(data, closed=self._closed)
-        self._set_meshes(data, face=self._filled, closed=self._closed)
+        if _meshes_enabled():
+            self._set_meshes(data, face=self._filled, closed=self._closed)
+        else:
+            self._set_empty_meshes()
         bbox = self._bounding_box[:, self.dims_displayed]
         self._box = create_box_from_bounding(bbox)
 

@@ -2,7 +2,7 @@ from typing import Literal
 
 import numpy as np
 
-from napari.layers.shapes._shapes_models.shape import Shape
+from napari.layers.shapes._shapes_models.shape import Shape, _meshes_enabled
 from napari.layers.shapes._shapes_utils import find_corners, rectangle_to_box
 from napari.types import ArrayLike
 
@@ -82,9 +82,12 @@ class Rectangle(Shape):
         self._clean_cache()
         data_displayed = self.data_displayed
         self._set_outline(data_displayed)
-        self._set_meshes(data_displayed, face=False)
-        self._face_vertices = data_displayed
-        self._face_triangles = np.array([[0, 1, 2], [0, 2, 3]])
+        if _meshes_enabled():
+            self._set_meshes(data_displayed, face=False)
+            self._face_vertices = data_displayed
+            self._face_triangles = np.array([[0, 1, 2], [0, 2, 3]])
+        else:
+            self._set_empty_meshes()
         # The data displayed are in this case the four corners
         self._box = rectangle_to_box(data_displayed)  # pyrefly: ignore [bad-argument-type]
         self.slice_key = self._slice_key_of(self.dims_not_displayed)

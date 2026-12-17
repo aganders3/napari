@@ -17,6 +17,7 @@ from napari.layers import Shapes
 from napari.layers.base._base_constants import ActionType
 from napari.layers.utils._text_constants import Anchor
 from napari.layers.utils.color_encoding import ConstantColorEncoding
+from napari.settings import get_settings
 from napari.utils._test_utils import (
     validate_all_params_in_docstring,
     validate_kwargs_sorted,
@@ -2931,9 +2932,12 @@ def test_outline_not_drawn_off_slice():
         ('ellipse', [[59, 222], [110, 289], [170, 243], [119, 176]]),
     ],
 )
-def test_add_shapes_to_2d_layer_in_3d_view(shape_type, data):
+@pytest.mark.parametrize('renderer', ['mesh', 'tiles'])
+def test_add_shapes_to_2d_layer_in_3d_view(shape_type, data, renderer):
     """A 2D layer shown in 3D: shapes (with or without a face mesh) can be
-    added after the first one."""
+    added after the first one. (With the tiles renderer, no shape has a
+    mesh.)"""
+    get_settings().experimental.shapes_renderer = renderer
     layer = Shapes(np.array([[11, 13], [111, 113]]), shape_type='path')
     layer._slice_dims(Dims(ndim=2, ndisplay=3))
     layer.add(np.array(data), shape_type=shape_type)

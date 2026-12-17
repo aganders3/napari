@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from vispy.scene import Axis, Image, Line, Node, STTransform
+from vispy.scene import Axis, Image, Node, ProjectedLine, STTransform
 
 from napari._vispy.visuals.text import Text
 
@@ -51,12 +51,10 @@ class ColorBar(Node):
         self.ticks.transform = STTransform()
         self.img = Image(parent=self)
         self.img.transform = STTransform()
-        self.box = Line(
+        self.box = ProjectedLine(
             pos=self._box_data,
             connect='strip',
-            method='gl',
             width=1,
-            antialias=True,
             parent=self,
         )
         self.box.transform = STTransform()

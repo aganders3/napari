@@ -2,7 +2,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 import numpy.typing as npt
-from vispy.scene.visuals import Compound, Line
+from vispy.scene.visuals import Compound, ProjectedLine
 
 from napari._vispy.visuals.markers import Markers
 from napari.layers.utils.interaction_box import (
@@ -46,11 +46,11 @@ class InteractionBox(Compound):
         self._edge_color = (0.0, 0.0, 1.0, 1.0)
 
         super().__init__(
-            [Line(antialias=True), Markers(antialias=0)], *args, **kwargs
+            [ProjectedLine(), Markers(antialias=0)], *args, **kwargs
         )
 
     @property
-    def line(self) -> Line:
+    def line(self) -> ProjectedLine:
         """The interaction box line visual component."""
         return self._subvisuals[0]
 

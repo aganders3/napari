@@ -45,11 +45,13 @@ def test_vispy_labels_polygon_overlay():
     assert vispy_labels_polygon._line.visible
     assert not vispy_labels_polygon._polygon.visible
     assert np.allclose(
-        vispy_labels_polygon._line.color[:3], layer._selected_color[:3]
+        vispy_labels_polygon._line.color[0, :3], layer._selected_color[:3]
     )
 
     labels_polygon.points = [(0, 0), (1, 1), (0, 3)]
-    assert not vispy_labels_polygon._line.visible
+    # the line draws the (closed) polygon border
+    assert vispy_labels_polygon._line.visible
+    assert len(vispy_labels_polygon._line.pos) == 4
     assert vispy_labels_polygon._polygon.visible
 
     layer.selected_label = layer.colormap.background_value

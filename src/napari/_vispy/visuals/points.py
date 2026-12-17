@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vispy.scene.visuals import Compound, Line
+from vispy.scene.visuals import Compound, ProjectedLine
 
 from napari._vispy.visuals.clipping_planes_mixin import ClippingPlanesMixin
 from napari._vispy.visuals.markers import Markers
@@ -20,7 +20,7 @@ class PointsVisual(ClippingPlanesMixin, Compound):
     Components:
         - Markers for points (vispy.MarkersVisual)
         - Markers for selection highlights (vispy.MarkersVisual)
-        - Lines for highlights (vispy.LineVisual)
+        - Lines for highlights (vispy.ProjectedLineVisual)
         - Text labels (vispy.TextVisual)
     """
 
@@ -29,7 +29,7 @@ class PointsVisual(ClippingPlanesMixin, Compound):
             [
                 Markers(),
                 Markers(),
-                Line(antialias=True),
+                ProjectedLine(),
                 Text(font_info=font_info),
             ],
             font_info=font_info,
@@ -47,7 +47,7 @@ class PointsVisual(ClippingPlanesMixin, Compound):
         return self._subvisuals[1]
 
     @property
-    def highlight_lines(self) -> Line:
+    def highlight_lines(self) -> ProjectedLine:
         """Highlight lines visual"""
         return self._subvisuals[2]
 

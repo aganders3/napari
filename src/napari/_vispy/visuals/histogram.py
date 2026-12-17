@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from vispy.scene.visuals import Compound, Line, Mesh
+from vispy.scene.visuals import Compound, Mesh, ProjectedLine
 
 
 class HistogramVisual(Compound):
@@ -35,8 +35,8 @@ class HistogramVisual(Compound):
 
         # Create sub-visuals
         self._bars = Mesh()
-        self._lut_line = Line(method='gl', antialias=True)
-        self._axes = Line(method='gl', antialias=True)
+        self._lut_line = ProjectedLine()
+        self._axes = ProjectedLine()
 
         # Set rendering order (higher = on top)
         self._bars.order = 0
@@ -110,7 +110,7 @@ class HistogramVisual(Compound):
         dummy_faces = np.array([[0, 1, 2]], dtype=np.uint32)
         self._bars.set_data(vertices=dummy_verts, faces=dummy_faces)
         self._lut_line.set_data(pos=dummy_line)
-        self._axes.set_data(pos=dummy_line)
+        self._axes.set_data(pos=dummy_line, connect='strip')
 
     def _clear(self) -> None:
         """Clear all visual elements."""
@@ -216,7 +216,6 @@ class HistogramVisual(Compound):
         x_coords.extend([x_max, x_max])
         y_coords.extend([1.0, 0.0])
 
-        # Combine into 2D positions (vispy Line with method='gl' expects 2D)
         pos = np.column_stack([x_coords, y_coords]).astype(np.float32)
         self._lut_line.set_data(pos=pos, color=self._lut_color, width=2.0)
 

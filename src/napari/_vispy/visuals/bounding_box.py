@@ -4,7 +4,7 @@ from itertools import product
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from vispy.scene.visuals import Compound, Line
+from vispy.scene.visuals import Compound, ProjectedLine
 
 from napari._vispy.visuals.markers import Markers
 from napari.utils.color import ColorValue
@@ -12,7 +12,7 @@ from napari.utils.color import ColorValue
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from vispy.visuals.line import LineVisual
+    from vispy.visuals.line import ProjectedLineVisual
 
 
 class BoundingBox(Compound):
@@ -48,11 +48,11 @@ class BoundingBox(Compound):
         self._marker_size = 1.0
 
         super().__init__(
-            [Line(antialias=True), Markers(antialias=0)], *args, **kwargs
+            [ProjectedLine(), Markers(antialias=0)], *args, **kwargs
         )
 
     @property
-    def lines(self) -> LineVisual:
+    def lines(self) -> ProjectedLineVisual:
         return self._subvisuals[0]
 
     @property

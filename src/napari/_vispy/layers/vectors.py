@@ -23,7 +23,42 @@ class VispyVectorsLayer(VispyBaseLayer):
         self._on_data_change()
 
     def _on_data_change(self) -> None:
-        # Make meshes
+        if self.layer.vector_style == 'line':
+            self._set_line_data()
+        else:
+            self._set_mesh_data()
+
+        self.node.update()
+        # Call to update order of translation values with new dims:
+        self._on_matrix_change()
+
+    def _set_line_data(self) -> None:
+        """Draw the vectors as screen-facing lines of constant scene width."""
+        vectors = self.layer._view_data
+        ndisplay = self.layer._slice_input.ndisplay
+
+        if len(vectors) == 0:
+            pos = np.zeros((2, ndisplay))
+            color = np.array([[0, 0, 0, 0]])
+        else:
+            starts = vectors[:, 0]
+            ends = starts + self.layer.length * vectors[:, 1]
+            # interleave the start and end of each vector
+            pos = np.stack([starts, ends], axis=1).reshape(-1, starts.shape[1])
+            pos = pos[:, ::-1]
+            color = np.repeat(self._line_colors(), 2, axis=0)
+
+        self.node.line.set_data(pos=pos, color=color)
+        self.node.mesh.visible = False
+        self.node.line.visible = True
+
+    def _line_colors(self) -> np.ndarray:
+        # one color per vector (_view_face_color has one per triangle)
+        color = self.layer.edge_color[self.layer._view_indices]
+        color[:, -1] *= self.layer._view_alphas
+        return color
+
+    def _set_mesh_data(self) -> None:
         vertices, faces = generate_vector_meshes(
             self.layer._view_data,
             self.layer.edge_width,
@@ -44,15 +79,22 @@ class VispyVectorsLayer(VispyBaseLayer):
         if ndisplay == 3 and ndim == 2:
             vertices = np.pad(vertices, ((0, 0), (0, 1)), mode='constant')
 
-        self.node.set_data(
+        self.node.mesh.set_data(
             vertices=vertices,
             faces=faces,
             face_colors=face_color,
         )
+        self.node.mesh.visible = True
+        self.node.line.visible = False
 
-        self.node.update()
-        # Call to update order of translation values with new dims:
-        self._on_matrix_change()
+    def _on_matrix_change(self) -> None:
+        super()._on_matrix_change()
+        # The line width is in scene units, but edge_width is in data units:
+        # scale it by the (mean) scale of the data to scene transform.
+        linear = self.node.transform.matrix[:3, :3]
+        ndisplay = self.layer._slice_input.ndisplay
+        scale = np.linalg.svd(linear[:ndisplay, :ndisplay], compute_uv=False)
+        self.node.line.set_data(width=self.layer.edge_width * scale.mean())
 
 
 def generate_vector_meshes(vectors, width, length, vector_style):

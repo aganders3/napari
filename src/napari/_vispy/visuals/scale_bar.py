@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from vispy.scene.visuals import Compound, Line
+from vispy.scene.visuals import Compound, ProjectedLine
 
 from napari._vispy.visuals.text import Text
 
@@ -43,7 +43,7 @@ class ScaleBar(Compound):
             font_size=10,
             font_info=font_info,
         )
-        self.line = Line(connect='segments', method='gl', antialias=True)
+        self.line = ProjectedLine(connect='segments')
         # order matters (last is drawn on top)
         super().__init__([self.text, self.line])
 

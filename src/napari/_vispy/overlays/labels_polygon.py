@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from vispy.scene.visuals import Compound, Line, Markers, Polygon
+from vispy.scene.visuals import Compound, Markers, Polygon, ProjectedLine
 
 from napari._vispy.overlays.base import LayerOverlayMixin, VispySceneOverlay
 from napari.layers.labels._labels_constants import Mode
@@ -56,15 +56,14 @@ class VispyLabelsPolygonOverlay(LayerOverlayMixin, VispySceneOverlay):
 
         self._nodes = Markers(pos=np.array(points), **self._nodes_kwargs)
 
-        self._polygon = Polygon(
-            pos=points,
-            border_method='agg',
-        )
+        # the border is drawn by self._line, which is also used when there
+        # are too few points for a polygon
+        self._polygon = Polygon(pos=points)
 
-        self._line = Line(pos=points, method='agg')
+        self._line = ProjectedLine(pos=points)
 
         super().__init__(
-            node=Compound([self._polygon, self._nodes, self._line]),
+            node=Compound([self._polygon, self._line, self._nodes]),
             **kwargs,
         )
 
@@ -126,15 +125,15 @@ class VispyLabelsPolygonOverlay(LayerOverlayMixin, VispySceneOverlay):
         else:
             points = np.empty((0, 2))
 
-        if num_points > 2:
-            self._polygon.visible = True
-            self._line.visible = False
+        self._polygon.visible = num_points > 2
+        line_points = points
+        if self._polygon.visible:
             self._polygon.pos = points
-        else:
-            self._polygon.visible = False
-            self._line.visible = num_points == 2
-            if self._line.visible:
-                self._line.set_data(pos=points)
+            # close the border
+            line_points = np.concatenate([points, points[:1]])
+        self._line.visible = num_points >= 2
+        if self._line.visible:
+            self._line.set_data(pos=line_points)
 
         self._nodes.set_data(
             pos=points,
@@ -151,7 +150,6 @@ class VispyLabelsPolygonOverlay(LayerOverlayMixin, VispySceneOverlay):
             self._polygon.mesh.set_data(faces=[])
         self._polygon.color = polygon_color
 
-        self._polygon.border_color = border_color
         self._line.set_data(color=border_color)
 
     def _update_color(self) -> None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 import numpy as np
-from vispy.scene.visuals import Compound, Line, Mesh
+from vispy.scene.visuals import Compound, Mesh, ProjectedLine
 
 from napari._vispy.utils.qt_font import FontInfo
 from napari._vispy.visuals.text import Text
@@ -182,7 +182,7 @@ class Axes(Compound):
 
         super().__init__(
             [
-                Line(connect='segments', method='gl', width=3, antialias=True),
+                ProjectedLine(connect='segments', width=3),
                 Mesh(),
                 Text(
                     text='1',

@@ -2920,3 +2920,22 @@ def test_outline_not_drawn_off_slice():
     layer.selected_data = set()
     layer._value = (0, None)
     assert layer._outline_shapes() == (None, None)  # hover-only path
+
+
+@pytest.mark.parametrize(
+    ('shape_type', 'data'),
+    [
+        ('path', [[11, 13], [111, 113]]),
+        ('line', [[11, 13], [111, 113]]),
+        ('polygon', [[11, 13], [111, 113], [22, 246]]),
+        ('ellipse', [[59, 222], [110, 289], [170, 243], [119, 176]]),
+    ],
+)
+def test_add_shapes_to_2d_layer_in_3d_view(shape_type, data):
+    """A 2D layer shown in 3D: shapes (with or without a face mesh) can be
+    added after the first one."""
+    layer = Shapes(np.array([[11, 13], [111, 113]]), shape_type='path')
+    layer._slice_dims(Dims(ndim=2, ndisplay=3))
+    layer.add(np.array(data), shape_type=shape_type)
+    assert layer.nshapes == 2
+    assert layer._data_view._vertices.shape[1] == 2

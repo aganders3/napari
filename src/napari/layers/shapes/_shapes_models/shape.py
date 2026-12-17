@@ -308,12 +308,16 @@ class Shape(ABC):
         return self._edge_vertices.shape[0]
 
     def _set_empty_edge(self) -> None:
-        self._edge_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
-        self._edge_offsets = np.empty((0, self.ndisplay), dtype=np.float32)
+        # (as many columns as the displayed data: fewer than ndisplay for a
+        # 2D shape in a 3D view)
+        ndim = len(self.dims_displayed)
+        self._edge_vertices = np.empty((0, ndim), dtype=np.float32)
+        self._edge_offsets = np.empty((0, ndim), dtype=np.float32)
         self._edge_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
 
     def _set_empty_face(self) -> None:
-        self._face_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
+        ndim = len(self.dims_displayed)
+        self._face_vertices = np.empty((0, ndim), dtype=np.float32)
         self._face_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
 
     def _set_meshes_compiled_3d(

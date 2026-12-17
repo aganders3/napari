@@ -31,6 +31,13 @@ there, and appends their lists to the texture.
 
 Outlines are simplified (within a fraction of a pixel) for the levels of
 detail of zoomed out views, built when needed and cached.
+
+Parallel planes (a stack: z = an offset of each shape) share the cells: a
+cell lists the shapes of all the planes over it, by plane, and its box spans
+their offsets. Each fragment intersects the ray with the plane of each shape
+(once per plane), and walks the planes front to back: the list of the cell in
+the order of increasing offsets, or a copy in the order of decreasing ones
+(the shapes of a plane keep their order). So a stack of planes is one draw.
 """
 
 from __future__ import annotations
@@ -86,8 +93,11 @@ uniform mat4 u_rel_to_render;  // plane - anchor -> render (clip)
 
 attribute vec2 a_corner;  // corner (0..3), top (1) or bottom (0)
 attribute vec4 a_tile;  // i, j (cells), first entry, number of entries
+// first entry from the top plane (z) down, lowest and highest plane
+attribute vec3 a_cell;
 
 varying vec4 v_tile;
+varying float v_rev;
 
 void main() {
     float k = a_corner.x;
@@ -95,8 +105,10 @@ void main() {
     float v = k < 1.5 ? 1.0 : 0.0;
     // (relative to the anchor, see the fragment shader)
     vec2 xy = (a_tile.xy + vec2(u, v) - u_anchor.xy - u_anchor.zw) * u_grid.z;
-    vec3 pos = vec3(xy, a_corner.y > 0.5 ? u_grid.w : -u_grid.w);
+    vec3 pos = vec3(xy, a_corner.y > 0.5 ? a_cell.z + u_grid.w
+                                         : a_cell.y - u_grid.w);
     v_tile = a_tile;
+    v_rev = a_cell.x;
     gl_Position = u_rel_to_render * vec4(pos, 1.0);
 }
 """
@@ -118,12 +130,13 @@ uniform float u_dz;  // (framebuffer) depth step along the view rays
 uniform float u_tol;  // precision of the bounding boxes
 
 varying vec4 v_tile;
+varying float v_rev;
 
 const int MAX_ENTRIES = 1000000;
 const int MAX_SEGS = 1000000;
 
 // One float texture holds, in order:
-// - shapes, 4 texels each: (half width, reach, closed, 0), bounding box
+// - shapes, 4 texels each: (half width, reach, closed, z), bounding box
 //   (x0, y0, x1, y1, from the grid origin), fill color, edge color
 // - segments: the edges (ax, ay, bx, by) of the shapes in the cells, from
 //   the corner of the cell
@@ -149,6 +162,35 @@ float rect_dist(vec2 q, vec2 lo, vec2 hi) {
     return length(max(max(lo - q, q - hi), 0.0));
 }
 
+// the plane (z) of an entry
+float entry_z(float i) {
+    vec4 ent = fetch(i);
+    return fetch(4.0 * (floor(abs(ent.x) + 0.5) - 1.0)).w;
+}
+
+// The size of a pixel at a point of a plane (perspective).
+float plane_px(vec2 p, float z, vec2 px) {
+    vec4 h = u_rel_to_fb * vec4(p, z, 1.0);
+    float zh = h.z / h.w;
+    return length(from_fb(vec3(px + vec2(1.0, 0.0), zh)) - from_fb(vec3(px, zh)));
+}
+
+// Where the ray hits plane z, from the cell (lo, hi), along the ray: -1
+// before it, 1 after it (for all of its points, and too far from them for
+// any stroke), 0 otherwise. Along the ray, -1 then 0 then 1: the planes of a
+// cell, front to back, may be skipped (before) and the rest dropped (after).
+float plane_side(float z, vec3 ro, vec3 rd, vec2 lo, vec2 hi, vec2 px) {
+    if (abs(rd.z) <= 1e-6) return 0.0;
+    vec2 p = ro.xy + (z - ro.z) / rd.z * rd.xy;
+    float along = dot(p - 0.5 * (lo + hi), rd.xy);
+    if (abs(along) <= 0.5 * (hi.x - lo.x) * (abs(rd.x) + abs(rd.y))) {
+        return 0.0;
+    }
+    float d = rect_dist(p, lo, hi) * abs(rd.z);
+    if (d <= u_grid.w + plane_px(p, z, px)) return 0.0;
+    return sign(along);
+}
+
 void main() {
     // The view ray through the center of this pixel (from the pixel alone:
     // the same in all the boxes that cover it), from the depth of the
@@ -157,49 +199,80 @@ void main() {
     vec3 ro = from_fb(vec3(px, 0.0));
     vec3 rd = (from_fb(vec3(px, u_dz)) - ro) * sign(u_dz);
     rd /= length(rd);
-    float px_size = length(from_fb(vec3(px + vec2(1.0, 0.0), 0.0)) - ro);
+    float px_size0 = length(from_fb(vec3(px + vec2(1.0, 0.0), 0.0)) - ro);
 
     float s = u_grid.z;
     vec2 lo = (floor(v_tile.xy + 0.5) - u_anchor.xy - u_anchor.zw) * s;
     vec2 hi = lo + s;
     bool hits_plane = abs(rd.z) > 1e-6;
-    float t_plane = hits_plane ? -ro.z / rd.z : 0.0;
-    vec2 p = ro.xy + t_plane * rd.xy;
-    if (hits_plane) {
-        // the size of a pixel at the plane (perspective)
-        vec4 h = u_rel_to_fb * vec4(p, 0.0, 1.0);
-        float zh = h.z / h.w;
-        vec3 q0 = from_fb(vec3(px, zh));
-        px_size = length(from_fb(vec3(px + vec2(1.0, 0.0), zh)) - q0);
-    }
-    // Exactly one cell is home (half-open). Seen from the top, only one box
-    // covers each pixel: some slack there (p, from the inverse transform,
-    // may be just outside of the box that covers the pixel).
-    float eps = abs(rd.z) > 0.9999 ? 0.25 * px_size : 0.0;
-    bool home = hits_plane && all(greaterThanEqual(p, lo - eps))
-        && all(lessThan(p, hi + eps));
-    // seen from the top (2D): only home fragments, strokes in the plane
-    bool flat = home && eps > 0.0;
-    // the home cell (of the hit point)
-    vec2 home_lo = home ? lo
-        : (floor(p / s + u_anchor.zw) - u_anchor.zw) * s;
-    vec2 home_hi = home_lo + s;
+    // Seen from the top, only one box covers each pixel: some slack there
+    // (p, from the inverse transform, may be just outside of the box that
+    // covers the pixel).
+    float slack = abs(rd.z) > 0.9999 ? 0.25 : 0.0;
     vec2 ref = lo + u_ref * s;
 
-    float first = floor(v_tile.z + 0.5);
+    // The ray at the plane of the shape (set for each plane, z):
+    float z = 1e30;
+    float t_plane = 0.0;
+    vec2 p = vec2(0.0);  // the hit point
+    float px_size = px_size0;  // the size of a pixel there
+    bool home = false;  // the hit point is in this cell (half-open)
+    bool flat = false;  // seen from the top (2D): strokes in the plane
+    vec2 home_lo = lo;  // the home cell (of the hit point)
+    vec2 home_hi = hi;
+    float d_cell = 0.0;
+
+    // (front to back: the planes from the nearest)
+    float first = floor((rd.z >= 0.0 ? v_tile.z : v_rev) + 0.5);
     float count = floor(v_tile.w + 0.5);
+    if (count > 8.0 && plane_side(entry_z(first), ro, rd, lo, hi, px) < 0.0) {
+        // (skip the planes before the cell: binary search)
+        float a = 0.0;  // before
+        float b = count;  // not before (or the end)
+        for (int it = 0; it < 32; it++) {
+            if (b - a <= 1.0) break;
+            float m = floor(0.5 * (a + b));
+            if (plane_side(entry_z(first + m), ro, rd, lo, hi, px) < 0.0) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        first += b;
+        count -= b;
+    }
     vec4 acc = vec4(0.0);  // premultiplied, front to back
-    bool any_fill = false;
-    float t_stroke = 1e30;
+    float t_hit = 1e30;
     for (int ke = 0; ke < MAX_ENTRIES; ke++) {
         if (float(ke) >= count) break;
         vec4 ent = fetch(first + float(ke));
         float sh = 4.0 * (floor(abs(ent.x) + 0.5) - 1.0);
         vec4 info = fetch(sh);
+        if (info.w != z) {
+            z = info.w;
+            t_plane = hits_plane ? (z - ro.z) / rd.z : 0.0;
+            p = ro.xy + t_plane * rd.xy;
+            px_size = px_size0;
+            if (hits_plane) px_size = plane_px(p, z, px);
+            // (the planes after the cell: dropped)
+            if (plane_side(z, ro, rd, lo, hi, px) > 0.0) break;
+            float eps = slack * px_size;
+            home = hits_plane && all(greaterThanEqual(p, lo - eps))
+                && all(lessThan(p, hi + eps));
+            flat = home && eps > 0.0;
+            home_lo = home ? lo
+                : (floor(p / s + u_anchor.zw) - u_anchor.zw) * s;
+            home_hi = home_lo + s;
+            // (from the hit point, the ray is at least this far from the
+            // points of the plane in this cell)
+            d_cell = rect_dist(p, lo, hi) * abs(rd.z);
+        }
         float hw0 = info.x;
         float reach_cell = info.y;
         bool closed = info.z > 0.5;
         float hw = max(hw0, 0.5 * px_size);
+        // not home: only strokes of this cell close to the ray (edge-on)
+        if (!home && d_cell > hw + px_size) continue;
         // edges farther than this from p can't be within reach of the ray
         float reach = home ? (hw + px_size) / max(abs(rd.z), 1e-3) : 1e30;
         if (home) {
@@ -257,7 +330,7 @@ void main() {
                 continue;
             }
             // closest points of the ray and the segment
-            vec3 A = vec3(a, 0.0);
+            vec3 A = vec3(a, z);
             vec3 E = vec3(e, 0.0);
             vec3 w0 = ro - A;
             float re = dot(rd, E);
@@ -292,18 +365,14 @@ void main() {
         vec3 rgb = edge_a * edge.rgb + (1.0 - edge_a) * fill_a * fill.rgb;
         acc.rgb += (1.0 - acc.a) * rgb;
         acc.a += (1.0 - acc.a) * a;
-        any_fill = any_fill || fill_a > 0.0;
-        if (edge_a > 0.0) t_stroke = min(t_stroke, t_ray);
+        // At the plane, except strokes away from it (near edge-on views).
+        bool at_plane = home && (fill_a > 0.0
+            || abs(t_plane - t_ray) <= u_grid.w + px_size);
+        t_hit = min(t_hit, at_plane ? t_plane : t_ray);
         if (acc.a > 0.998) break;
     }
     if (acc.a <= 1.0 / 512.0) discard;
     gl_FragColor = vec4(acc.rgb / acc.a, acc.a);
-
-    // At the plane, except strokes away from it (near edge-on views).
-    float t_hit = t_plane;
-    if (!home || (!any_fill && abs(t_plane - t_stroke) > u_grid.w + px_size)) {
-        t_hit = t_stroke;
-    }
     vec4 hit = u_rel_to_fb * vec4(ro + t_hit * rd, 1.0);
     gl_FragDepth = 0.5 * (hit.z / hit.w + u_fb_anchor.z) + 0.5;
 }
@@ -575,15 +644,19 @@ class _Geom:
         self.bbox[k] = _bboxes(np.asarray(verts, np.float64), [0], [n])[0]
 
 
-def build_cells(geom, closed, reach, grid, shapes, rect):
+def build_cells(geom, closed, reach, grid, shapes, rect, z=None):
     """Cells of rect, their entries and segments.
 
     geom: _Geom; closed, reach: of each shape; grid: dict (g0, s: cell size,
     n: cells along x, y); shapes: the shapes (ascending, not empty) that may
-    touch rect; rect: (i0, j0, i1, j1) cells (inclusive).
+    touch rect; rect: (i0, j0, i1, j1) cells (inclusive); z: the plane
+    (offset) of each shape (None: all 0).
 
     Returns a dict:
-    - cells: i, j, first entry and number of entries (non-empty cells)
+    - cells: i, j, first entry and number of entries (by plane, from the
+      lowest, each from the top shape down), first entry of the same entries
+      by plane from the highest (the same if one plane), lowest and highest
+      plane (non-empty cells)
     - ent: shape, inside flag, first segment, segments, stroked segments
     - segs: (ax, ay, bx, by) float32
     """
@@ -602,21 +675,29 @@ def build_cells(geom, closed, reach, grid, shapes, rect):
     nxt = np.arange(1, len(v) + 1)
     nxt[first + lengths - 1] = first
     e_all = np.flatnonzero(kd > 0)
+    # rank of each shape in the cells (by plane, then from the top down)
+    zl = np.zeros(n_l) if z is None else np.asarray(z, np.float64)[shapes]
+    by_rank = np.lexsort((-np.arange(n_l), zl))
+    rank = np.empty(n_l, np.int64)
+    rank[by_rank] = np.arange(n_l)
 
     # --- edges -> the cells within their reach
     a, b = v[e_all], v[nxt[e_all]]
     r = reach[shapes][lsid[e_all]]
     lo = np.floor((np.minimum(a, b) - r[:, None] - g0) / s).astype(np.int64)
     hi = np.floor((np.maximum(a, b) + r[:, None] - g0) / s).astype(np.int64)
+    # exactly within reach, only for long diagonal edges (for the others,
+    # the cells of the bounding box are (almost) the same; before clipping
+    # to rect: the same cells as the whole grid)
+    long = np.all(hi - lo > 1, axis=1)
     lo, hi = np.maximum(lo, clo), np.minimum(hi, chi)
     ok = np.all(lo <= hi, axis=1)
     pe = e_all
     if not ok.all():
         pe, a, b, r, lo, hi = e_all[ok], a[ok], b[ok], r[ok], lo[ok], hi[ok]
+        long = long[ok]
     item, ci, cj = _expand(lo[:, 0], hi[:, 0], lo[:, 1], hi[:, 1])
-    # exactly within reach, only for long diagonal edges (for the others,
-    # the cells of the bounding box are (almost) the same)
-    chk = np.flatnonzero(np.all(hi - lo > 1, axis=1)[item])
+    chk = np.flatnonzero(long[item])
     if len(chk):
         it = item[chk]
         c0 = g0 + np.column_stack([ci[chk], cj[chk]]) * s
@@ -684,7 +765,7 @@ def build_cells(geom, closed, reach, grid, shapes, rect):
         in_shape = cl[kk]
 
     # --- entries: (cell, shape) runs of the pairs and inside flags, sorted
-    # by cell, then from the top shape down (radix sort: stable, linear)
+    # by cell, then by rank (radix sort: stable, linear)
     item_cell = np.concatenate([pair_cell, in_cell])
     item_shape = np.concatenate([lsid[pair_edge], in_shape])
     item_edge = np.concatenate([pair_edge, np.full(len(in_cell), -1)])
@@ -692,7 +773,7 @@ def build_cells(geom, closed, reach, grid, shapes, rect):
     fill_only = np.concatenate(
         [kd[pair_edge] < 1.5, np.zeros(len(in_cell), bool)]
     )
-    key = (item_cell * n_l + (n_l - 1 - item_shape)) * 2 + fill_only
+    key = (item_cell * n_l + rank[item_shape]) * 2 + fill_only
     order = _radix_argsort(key, int(2 * n_l * max(n_cells, 1)).bit_length())
     key, item_edge = key[order] >> 1, item_edge[order]
     is_seg = item_edge >= 0
@@ -701,7 +782,8 @@ def build_cells(geom, closed, reach, grid, shapes, rect):
     run_end = np.append(run[1:], len(key))
     ent_key = key[run]
     ent_cell = ent_key // max(n_l, 1)
-    ent_shape = shapes[n_l - 1 - ent_key % max(n_l, 1)] if n_l else ent_key
+    ent_rank = ent_key % max(n_l, 1)
+    ent_shape = shapes[by_rank[ent_rank]] if n_l else ent_key
     n_seg_before = np.concatenate([[0], np.cumsum(is_seg)])
     ent_seg_first = n_seg_before[run]
     ent_seg_count = n_seg_before[run_end] - ent_seg_first
@@ -719,14 +801,33 @@ def build_cells(geom, closed, reach, grid, shapes, rect):
     segs = _local_segments(
         v[seg_e], v[nxt[seg_e]], corner, s, 2 * reach[shapes][lsid[seg_e]]
     )
+    ent = [ent_shape, ent_in, ent_seg_first, ent_seg_count, ent_stroked]
+    cell_count = np.diff(cell_first, append=len(ent_cell))
+    # planes of the cells; the entries of the cells of several planes again,
+    # by plane from the highest
+    ez = zl[by_rank[ent_rank]] if n_l else np.zeros(0)
+    zlo = ez[cell_first] if len(ez) else np.zeros(0)
+    zhi = ez[cell_first + cell_count - 1] if len(ez) else np.zeros(0)
+    cell_rev = cell_first.copy()
+    multi = np.flatnonzero(zlo != zhi)
+    if len(multi):
+        sel = _ranges(cell_first[multi], cell_count[multi])
+        rev = sel[np.lexsort((ent_rank[sel], -ez[sel], ent_cell[sel]))]
+        ent = [np.concatenate([e, e[rev]]) for e in ent]
+        cell_rev[multi] = (
+            len(ent_cell) + np.cumsum(cell_count[multi]) - cell_count[multi]
+        )
     return {
         'cells': (
             clo[0] + cid % w,
             clo[1] + cid // w,
             cell_first,
-            np.diff(cell_first, append=len(ent_cell)),
+            cell_count,
+            cell_rev,
+            zlo,
+            zhi,
         ),
-        'ent': (ent_shape, ent_in, ent_seg_first, ent_seg_count, ent_stroked),
+        'ent': tuple(ent),
         'segs': segs,
     }
 
@@ -813,13 +914,15 @@ class _TileSet:
         self._center = np.zeros(3)
         self._scale = 1.0
         self._tile_vbo = gloo.VertexBuffer(divisor=1)
+        self._cell_vbo = gloo.VertexBuffer(divisor=1)
         self.uniforms = {}
-        self._tile_data = np.zeros((0, 4), np.float32)
+        self._tile_data = np.zeros((0, 7), np.float32)
         self._tile_order = None
-        self._signs = (1, 1)
+        self._view = ('dir', 1, 1)
         self._geom = _Geom(np.zeros((0, 2)), np.zeros(0), np.zeros(0, int))
         self._closed = np.zeros(0, bool)
         self._hw = np.zeros(0)
+        self._z = np.zeros(0)
         self._fill = np.zeros((0, 4), np.float32)
         self._edge = np.zeros((0, 4), np.float32)
         self._sources = None
@@ -831,9 +934,18 @@ class _TileSet:
     # --- data
 
     def set_data(
-        self, paths, closed, fill_color, edge_color, edge_width, sources=None
+        self,
+        paths,
+        closed,
+        fill_color,
+        edge_color,
+        edge_width,
+        sources=None,
+        z=None,
     ):
         """Set the shapes, in drawing order (bottom first).
+
+        z: the plane (offset along z) of each shape (None: all 0).
 
         The cells are built when drawn, for the level of detail of the view
         (outlines simplified within _LOD_PX pixels), and cached.
@@ -846,8 +958,9 @@ class _TileSet:
         fill_color = np.asarray(fill_color, np.float32).reshape(-1, 4)
         edge_color = np.asarray(edge_color, np.float32).reshape(-1, 4)
         edge_width = np.asarray(edge_width, np.float64)
+        z = np.zeros(len(paths)) if z is None else np.asarray(z, np.float64)
         if sources is not None and self._try_incremental(
-            paths, closed, fill_color, edge_color, edge_width, sources
+            paths, closed, fill_color, edge_color, edge_width, sources, z
         ):
             return
         self._sources = None if sources is None else list(sources)
@@ -857,13 +970,14 @@ class _TileSet:
         self._closed = closed
         self._geom = _Geom(verts, edge_kinds(verts, lengths, closed), lengths)
         self._hw = edge_width / 2
+        self._z = z
         self._fill = fill_color
         self._edge = edge_color
         if len(paths) == 0 or not len(verts):
             self._n = 0
             self.update()
             return
-        self._center = np.append(verts.mean(axis=0), 0.0)
+        self._center = np.append(verts.mean(axis=0), 0.5 * (z.min() + z.max()))
         self._scale = float(np.ptp(verts, axis=0).max()) or 1.0
         d = np.diff(verts, axis=0)
         self._eps_min = (
@@ -872,7 +986,7 @@ class _TileSet:
         self._n = -1  # (not built yet)
         self.update()
 
-    def _try_incremental(self, paths, closed, fill, edge, width, sources):
+    def _try_incremental(self, paths, closed, fill, edge, width, sources, z):
         old = self._sources
         n_old, n = len(self._closed), len(paths)
         if old is None or n_old == 0 or n not in (n_old, n_old + 1):
@@ -888,6 +1002,7 @@ class _TileSet:
             np.flatnonzero(
                 (closed[:m] != self._closed[:m])
                 | (width[:m] / 2 != self._hw[:m])
+                | (z[:m] != self._z[:m])
             ).tolist()
         )
         recolor = np.flatnonzero(
@@ -908,6 +1023,7 @@ class _TileSet:
                 fill_color=fill[ks],
                 edge_color=edge[ks],
                 edge_width=width[ks],
+                z=z[ks],
             )
         return True
 
@@ -919,6 +1035,7 @@ class _TileSet:
         fill_color=None,
         edge_color=None,
         edge_width=None,
+        z=None,
     ):
         """Edit some shapes in place (index == number of shapes: a new one,
         on top; an empty path: no shape).
@@ -934,6 +1051,7 @@ class _TileSet:
             grow = n_new - n_old
             self._closed = np.append(self._closed, np.ones(grow, bool))
             self._hw = np.append(self._hw, np.zeros(grow))
+            self._z = np.append(self._z, np.zeros(grow))
             self._fill = np.vstack(
                 [self._fill, np.zeros((grow, 4), np.float32)]
             )
@@ -948,8 +1066,13 @@ class _TileSet:
             self._closed[indices] = closed
         if edge_width is not None:
             self._hw[indices] = np.asarray(edge_width, np.float64) / 2
+        if z is not None:
+            self._z[indices] = z
         geometry = (
-            paths is not None or closed is not None or edge_width is not None
+            paths is not None
+            or closed is not None
+            or edge_width is not None
+            or z is not None
         )
         if not geometry:
             for rec in self._levels.values():
@@ -1008,7 +1131,13 @@ class _TileSet:
         n = grid['n']
         reach = self._hw + grid['margin']
         out = build_cells(
-            geom, self._closed, reach, grid, ne, (0, 0, n[0] - 1, n[1] - 1)
+            geom,
+            self._closed,
+            reach,
+            grid,
+            ne,
+            (0, 0, n[0] - 1, n[1] - 1),
+            self._z,
         )
         shape_cap = n_s + max(64, n_s // 4)
         top = 4 * shape_cap
@@ -1023,7 +1152,7 @@ class _TileSet:
             'rows': rows,
             'top': top,
             'shape_cap': shape_cap,
-            'cells': np.zeros((0, 4)),
+            'cells': np.zeros((0, 7)),
             'segs': 0,
             'texture': None,
         }
@@ -1048,6 +1177,7 @@ class _TileSet:
         tab[ks, 0, 0] = self._hw[ks]
         tab[ks, 0, 1] = rec['reach'][ks]
         tab[ks, 0, 2] = self._closed[ks]
+        tab[ks, 0, 3] = self._z[ks]
         # (empty shapes: an empty box, never drawn)
         bbox = np.where(np.isfinite(geom.bbox[ks]), geom.bbox[ks], 0.0)
         bbox[geom.length[ks] == 0] = (1, 1, 0, 0)
@@ -1085,9 +1215,14 @@ class _TileSet:
         ent[:, 3] = stroked
         rec['top'] = end
         rec['segs'] += len(segs)
-        ci, cj, cf, cc = out['cells']
+        ci, cj, cf, cc, cr, zlo, zhi = out['cells']
         rec['cells'] = np.vstack(
-            [rec['cells'], np.column_stack([ci, cj, cf + o_ent, cc])]
+            [
+                rec['cells'],
+                np.column_stack(
+                    [ci, cj, cf + o_ent, cc, cr + o_ent, zlo, zhi]
+                ),
+            ]
         )
         if rec['texture'] is not None and end > o_seg:
             self._upload(rec, o_seg, end)
@@ -1097,10 +1232,18 @@ class _TileSet:
         """Drop the lists of the replaced cells (and grow if needed)."""
         d, lv = rec['data'], rec['cells']
         top = 4 * rec['shape_cap']
-        first, count = lv[:, 2].astype(np.int64), lv[:, 3].astype(np.int64)
+        n_lv = len(lv)
+        count = lv[:, 3].astype(np.int64)
+        multi = lv[:, 4] != lv[:, 2]  # (and their entries by plane down)
+        first = np.r_[lv[:, 2], lv[multi, 4]].astype(np.int64)
+        count = np.r_[count, count[multi]]
         ent = d[_ranges(first, count)]
+        # (the segments of the entries by plane down: those of the same
+        # entries of the cell, from the lowest plane)
+        n_p = int(count[:n_lv].sum())
         s_first = ent[:, 1].astype(np.int64)
         s_count = ent[:, 2].astype(np.int64)
+        s_count[n_p:] = 0
         segs = d[_ranges(s_first, s_count)]
         need = top + len(segs) + len(ent) + extra
         if need * 1.25 > len(d):
@@ -1117,9 +1260,17 @@ class _TileSet:
             self.uniforms['u_tex_shape'] = (_TEX_WIDTH, rows)
         o_ent = top + len(segs)
         d[top:o_ent] = segs
-        ent[:, 1] = top + np.cumsum(s_count) - s_count
+        moved = top + np.cumsum(s_count) - s_count
+        if len(ent) > n_p:
+            src = np.where(s_count[:n_p] > 0, s_first[:n_p], -1)
+            by_src = np.argsort(src, kind='stable')
+            k = np.searchsorted(src[by_src], s_first[n_p:])
+            moved[n_p:] = moved[by_src[np.minimum(k, n_p - 1)]]
+        ent[:, 1] = moved
         d[o_ent : o_ent + len(ent)] = ent
-        lv[:, 2] = o_ent + np.cumsum(count) - count
+        new_first = o_ent + np.cumsum(count) - count
+        lv[:, 2] = lv[:, 4] = new_first[:n_lv]
+        lv[multi, 4] = new_first[n_lv:]
         rec['top'] = o_ent + len(ent)
         rec['segs'] = len(segs)
         self._upload(rec, 0, rec['top'])
@@ -1165,7 +1316,9 @@ class _TileSet:
             & np.all(geom.bbox[:, :2] - rr <= whi, axis=1)
             & np.all(geom.bbox[:, 2:] + rr >= wlo, axis=1)
         )
-        out = build_cells(geom, self._closed, rec['reach'], grid, near, rect)
+        out = build_cells(
+            geom, self._closed, rec['reach'], grid, near, rect, self._z
+        )
         cells = rec['cells']
         ci = cells[:, :2].astype(np.int64)
         inside = np.all((ci >= lo) & (ci <= hi), axis=1)
@@ -1176,7 +1329,7 @@ class _TileSet:
     def _show(self, rec):
         self._tile_data = rec['cells']
         self._tile_order = None
-        self._set_order(self._signs)
+        self._set_order(self._view)
         self._n = len(rec['cells'])
         p = self.uniforms
         p['u_data'] = rec['texture']
@@ -1214,28 +1367,21 @@ class _TileSet:
     def _unit(self):
         return self._scale * 2.0**-24
 
-    def _set_order(self, signs):
-        """Draw the cells back to front, for views towards +x/-x, +y/-y.
-
-        Along any ray, i and j are monotonic: the cells in rows and columns,
-        each axis from far to near, composite the cells that a ray crosses
-        in order (strokes behind a translucent fill, near edge-on, show
-        through).
-        """
-        if signs == self._tile_order:
+    def _set_order(self, view):
+        """Draw the cells back to front (see _cell_order)."""
+        if view == self._tile_order:
             return
-        self._tile_order = signs
-        d = self._tile_data
-        n = _MAX_CELLS
-        i = d[:, 0] if signs[0] < 0 else n - 1 - d[:, 0]
-        j = d[:, 1] if signs[1] < 0 else n - 1 - d[:, 1]
-        order = _radix_argsort((j * n + i).astype(np.int64), 20)
-        self._tile_vbo.set_data(np.ascontiguousarray(d[order], np.float32))
+        self._tile_order = view
+        d = np.asarray(self._tile_data[_cell_order(self._tile_data, view)])
+        d = d.astype(np.float32)
+        self._tile_vbo.set_data(np.ascontiguousarray(d[:, :4]))
+        self._cell_vbo.set_data(np.ascontiguousarray(d[:, 4:7]))
 
-    def prepare_view(self, to_fb, from_fb):
+    def prepare_view(self, to_fb, from_fb, eye=None):
         """Level of detail and order of the cells, for the view.
 
-        to_fb, from_fb: plane <-> framebuffer (functions of (N, 3) arrays).
+        to_fb, from_fb: plane <-> framebuffer (functions of (N, 3) arrays);
+        eye: the eye in the plane (None: parallel rays).
         Returns the depth (in the framebuffer) of the center of the shapes.
         """
         # view direction and size of a pixel (at the center of the shapes)
@@ -1250,15 +1396,27 @@ class _TileSet:
                 ]
             )
         )
-        d = far - near
-        self._signs = (1 if d[0] >= 0 else -1, 1 if d[1] >= 0 else -1)
         px = np.linalg.norm(side - center)
         eps = _LOD_PX * px
         level = None
         if _LOD_PX > 0 and eps > self._eps_min:
             level = int(np.floor(np.log2(eps / self._unit)))
         self._use_level(level)
-        self._set_order(self._signs)
+        if eye is None:
+            d = far - near
+            self._view = (
+                'dir',
+                1 if d[0] >= 0 else -1,
+                1 if d[1] >= 0 else -1,
+            )
+        else:
+            g = self._levels[self._level]['grid']
+            e = np.floor((eye[:2] - g['g0']) / g['s'])
+            self._view = (
+                'eye',
+                *np.clip(e, -1, _MAX_CELLS).astype(int).tolist(),
+            )
+        self._set_order(self._view)
         return fb[2]
 
     def view_uniforms(self, plane_to_fb, fb_to_render, center_fb):
@@ -1307,6 +1465,37 @@ class _TileSet:
         }
 
 
+def _cell_order(cells, view):
+    """The order to draw cells (i, j first) back to front: view: ('dir',
+    sign x, sign y) for parallel rays (towards +x/-x, +y/-y), or ('eye', i,
+    j), the cell of the eye, for rays from a point (perspective).
+
+    Along any ray, i and j are monotonic, away from the eye: the cells in
+    rows and columns, each axis from far to near, composite the cells that a
+    ray crosses in order (the planes of a stack, and strokes behind a
+    translucent fill, near edge-on, show through).
+    """
+    n = _MAX_CELLS
+    if view[0] == 'dir':
+        i = cells[:, 0] if view[1] < 0 else n - 1 - cells[:, 0]
+        j = cells[:, 1] if view[2] < 0 else n - 1 - cells[:, 1]
+    else:
+        # (beyond the grid: clipped, the same order)
+        ei, ej = np.clip(view[1:], -1, n)
+        i = n - 1 - np.minimum(np.abs(cells[:, 0] - ei), n - 1)
+        j = n - 1 - np.minimum(np.abs(cells[:, 1] - ej), n - 1)
+    return _radix_argsort((j * n + i).astype(np.int64), 20)
+
+
+def _eye(plane_to_fb):
+    """The eye (the center of projection) in the plane, or None (parallel
+    rays): the point that maps to infinity along the depth."""
+    e = np.linalg.inv(plane_to_fb) @ np.array([0.0, 0.0, 1.0, 0.0])
+    if abs(e[3]) <= 1e-12 * np.linalg.norm(e[:3]):
+        return None
+    return e[:3] / e[3]
+
+
 def _matrix(transform):
     """4x4 (column vectors) of a linear (projective) vispy transform."""
     return np.asarray(transform.map(np.eye(4)), np.float64).T
@@ -1338,8 +1527,8 @@ class ShapesTilesVisual(Visual):
     """Shapes composited per pixel (see the module docstring).
 
     The shapes are in one or more planes: z = 0 of the visual (set_data), or
-    planes of the visual (set_planes), each with its own cells, drawn back to
-    front.
+    planes of the visual (set_planes): stacks of parallel planes, each with
+    its own cells and one draw, drawn back to front.
     """
 
     def __init__(self) -> None:
@@ -1381,9 +1570,10 @@ class ShapesTilesVisual(Visual):
     def set_planes(self, planes):
         """Set the shapes of each plane.
 
-        planes: (key, matrix, data) for each plane: key: hashable (the same
-        key as last time: only the changed shapes of the plane are updated, if
-        sources are given), matrix: 4x4 (orthonormal) plane (x, y, z = 0)
+        planes: (key, matrix, data) for each stack of parallel planes: key:
+        hashable (the same key as last time: only the changed shapes of the
+        stack are updated, if sources are given), matrix: 4x4 (orthonormal)
+        planes (x, y, z = the offset of each shape, see _TileSet.set_data)
         -> visual, data: the arguments of _TileSet.set_data.
         """
         old = self._sets
@@ -1446,7 +1636,9 @@ class ShapesTilesVisual(Visual):
                 continue
             inv = np.linalg.inv(matrix)
             depth = tiles.prepare_view(
-                _map(matrix, to_fb), _unmap(to_fb.inverse, inv)
+                _map(matrix, to_fb),
+                _unmap(to_fb.inverse, inv),
+                _eye(to_fb_matrix @ matrix),
             )
             if tiles._n:
                 todo.append((-depth, matrix, inv, tiles))
@@ -1470,6 +1662,7 @@ class ShapesTilesVisual(Visual):
                 for name, value in tiles.uniforms.items():
                     p[name] = value
                 p['a_tile'] = tiles._tile_vbo
+                p['a_cell'] = tiles._cell_vbo
                 rel = tiles.view_uniforms(
                     to_fb_matrix @ matrix, fb_to_render, center_fb
                 )

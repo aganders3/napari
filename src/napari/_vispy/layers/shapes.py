@@ -116,24 +116,34 @@ class VispyShapesLayer(VispyBaseLayer):
             or shapes[indices[0]]._edge_path.shape[1] == 2
         )
         if flat:
-            planes = {None: indices} if indices else {}
+            stacks = {None: (indices, None)} if indices else {}
             lines = []
         else:
-            planes, lines = _group_by_plane(data_view, indices)
+            stacks, lines = _group_by_plane(data_view, indices)
         self.node.shape_tiles.set_planes(
-            [(key, *self._plane_data(key, ks)) for key, ks in planes.items()]
+            [
+                (key, *self._plane_data(key, ks, offsets))
+                for key, (ks, offsets) in stacks.items()
+            ]
         )
         self._set_edge_data(lines)
 
-    def _plane_data(self, key, indices):
-        """The matrix (plane -> visual) and data of the shapes in a plane."""
+    def _plane_data(self, key, indices, offsets=None):
+        """The matrix (planes -> visual) and data of the shapes in a stack of
+        parallel planes (offsets: of the plane of each shape)."""
         data_view = self.layer._data_view
         shapes = [data_view.shapes[i] for i in indices]
-        matrix = _plane_matrix(key)
+        z = None
         if key is None:
             # 2D: (x, y) = (column, row)
+            matrix = np.eye(4)
             paths = [s._edge_path[:, ::-1] for s in shapes]
         else:
+            # (from the middle plane)
+            offsets = np.asarray(offsets, dtype=float)
+            base = 0.5 * (offsets.min() + offsets.max())
+            z = offsets - base
+            matrix = _plane_matrix((key, base))
             inv = np.linalg.inv(matrix)
             paths = [
                 (s._edge_path[:, ::-1] @ inv[:3, :3].T + inv[:3, 3])[:, :2]
@@ -149,6 +159,7 @@ class VispyShapesLayer(VispyBaseLayer):
             'edge_width': np.array([s.edge_width for s in shapes]),
             # (edits: only the shapes whose outline changed are rebuilt)
             'sources': [s._edge_path for s in shapes],
+            'z': z,
         }
         return matrix, data
 
@@ -346,12 +357,14 @@ def _plane_matrix(key) -> np.ndarray:
 
 
 def _group_by_plane(data_view, indices):
-    """Group the (3D displayed) shapes by plane.
+    """Group the (3D displayed) shapes by the orientation of their plane:
+    stacks of parallel planes (drawn together).
 
-    Returns {plane key: shape indices} (see _plane_matrix; in z order) and
-    the shapes that are not in a plane (drawn as lines).
+    Returns {orientation: (shape indices (in z order), offset of the plane of
+    each)} (an axis or a normal and offsets as in _plane_matrix) and the
+    shapes that are not in a plane (drawn as lines).
     """
-    planes: dict = {}
+    stacks: dict = {}
     lines = []
     for i in indices:
         shape = data_view.shapes[i]
@@ -373,5 +386,7 @@ def _group_by_plane(data_view, indices):
             normal = normal * np.sign(normal[k])
             normal = tuple(np.round(normal, 6))
             key = (normal, round(float(np.dot(point[::-1], normal)), 6))
-        planes.setdefault(key, []).append(i)
-    return planes, lines
+        ks, offsets = stacks.setdefault(key[0], ([], []))
+        ks.append(i)
+        offsets.append(key[1])
+    return stacks, lines

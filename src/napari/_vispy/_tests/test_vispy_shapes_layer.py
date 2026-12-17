@@ -46,28 +46,38 @@ def test_only_the_shapes_of_the_slice_are_drawn():
 
 @pytest.mark.usefixtures('tiles_renderer')
 def test_3d_shapes_are_drawn_in_their_planes():
-    """Planar shapes are drawn per plane; the others as lines."""
+    """Planar shapes are drawn in stacks of parallel planes (one draw each);
+    the others as lines."""
     square_z0 = np.pad(SQUARE, ((0, 0), (1, 0)))
     square_z5 = np.pad(SQUARE, ((0, 0), (1, 0)), constant_values=5)
     tilted = np.array([[0, 0, 0], [5, 10, 0], [5, 10, 10], [0, 0, 10]])
     not_planar = np.array([[0, 0, 0], [5, 10, 0], [0, 10, 10], [5, 0, 10]])
-    layer = Shapes([square_z0, square_z5, tilted, not_planar])
+    data = [square_z0, square_z5, tilted, not_planar]
+    layer = Shapes(data)
     layer._slice_dims(Dims(ndim=3, ndisplay=3))
     vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
 
     sets = vispy_layer.node.shape_tiles._sets
-    assert len(sets) == 3
+    # the two squares (parallel planes) and the tilted shape
+    assert sorted(len(t._closed) for _, t in sets.values()) == [1, 2]
     assert vispy_layer.node.shape_tiles.n_shapes == 3
     assert vispy_layer.node.shape_edges.visible
+    drawn = []
     for key, (matrix, tiles) in sets.items():
-        # the outlines in their plane: z = 0 there
-        verts = tiles._geom.verts
-        assert verts.shape[1] == 2
-        # back to 3D (x, y, z) by the plane matrix
-        world = np.column_stack([verts, np.zeros(len(verts))])
-        world = world @ matrix[:3, :3].T + matrix[:3, 3]
         assert key is not None
-        assert np.ptp(world @ matrix[:3, 2]) < 1e-6
+        # each outline at its offset (z) in the planes, back to 3D (x, y, z)
+        for k in range(len(tiles._closed)):
+            verts, _ = tiles._geom.shape(k)
+            assert verts.shape[1] == 2
+            local = np.column_stack([verts, np.full(len(verts), tiles._z[k])])
+            drawn.append(local @ matrix[:3, :3].T + matrix[:3, 3])
+    # (napari: (z, y, x); the plane normals are rounded)
+    for shape in layer._data_view.shapes[:3]:
+        path = shape._edge_path[:, ::-1]
+        assert any(
+            d.shape == path.shape and np.allclose(d, path, atol=1e-4)
+            for d in drawn
+        )
 
 
 def test_renderer_switches_live():

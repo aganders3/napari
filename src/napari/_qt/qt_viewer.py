@@ -77,8 +77,8 @@ if TYPE_CHECKING:
         QShowEvent,
     )
 
+    from napari._qt._canvas_backend import CanvasBackend
     from napari._qt.layer_controls import QtLayerControlsContainer
-    from napari._vispy.layers.base import VispyBaseLayer
     from napari.components import ViewerModel
     from napari.types import ScreenshotArray
     from napari.utils.events import Event
@@ -116,6 +116,28 @@ def _npe2_decode_selected_filter(
     return None
 
 
+def _canvas_class_from_settings() -> type[CanvasBackend]:
+    """Return the canvas class for ``experimental.rendering_backend``.
+
+    Falls back to vispy, with a warning, if the backend's package is missing.
+    """
+    from napari.settings._experimental import RenderingBackend
+
+    backend = get_settings().experimental.rendering_backend
+    if backend == RenderingBackend.pygfx:
+        try:
+            from napari_pygfx import PygfxCanvas
+        except ImportError:
+            warnings.warn(
+                "The 'pygfx' rendering backend requires the 'napari-pygfx' "
+                'package. Using vispy.',
+                stacklevel=3,
+            )
+        else:
+            return PygfxCanvas
+    return VispyCanvas
+
+
 class QtViewer(QSplitter):
     """Qt view for the napari Viewer model.
 
@@ -126,18 +148,18 @@ class QtViewer(QSplitter):
     show_welcome_screen : bool, optional
         Flag to show a welcome message when no layers are present in the
         canvas. Default is `False`.
-    canvas_class : napari._vispy.canvas.VispyCanvas
-        The VispyCanvas class providing the Vispy SceneCanvas. Users can also
-        have a custom canvas here.
+    canvas_class : type[napari._qt._canvas_backend.CanvasBackend] | None, optional
+        The canvas class, matching the ``CanvasBackend`` protocol. By
+        default, chosen by the ``experimental.rendering_backend`` setting.
     tips : Sequence[str] | None, optional
         Custom welcome-screen tips. By default, the built-in napari tips are
         used.
 
     Attributes
     ----------
-    canvas : napari._vispy.canvas.VispyCanvas
-        The VispyCanvas class providing the Vispy SceneCanvas. Users can also
-        have a custom canvas here.
+    canvas : napari._qt._canvas_backend.CanvasBackend
+        The rendering canvas; a ``VispyCanvas`` unless another backend was
+        chosen.
     dims : napari.qt_dims.QtDims
         Dimension sliders; Qt View for Dims model.
     show_welcome_screen : bool
@@ -163,7 +185,7 @@ class QtViewer(QSplitter):
         self,
         viewer: ViewerModel,
         show_welcome_screen: bool = False,
-        canvas_class: type[VispyCanvas] = VispyCanvas,
+        canvas_class: type[CanvasBackend] | None = None,
         tips: Sequence[str] | None = None,
     ) -> None:
         super().__init__()
@@ -202,7 +224,9 @@ class QtViewer(QSplitter):
         main_layout.setSpacing(0)
 
         # This dictionary holds the corresponding vispy visual for each layer
-        self.canvas: VispyCanvas = canvas_class(
+        if canvas_class is None:
+            canvas_class = _canvas_class_from_settings()
+        self.canvas: CanvasBackend = canvas_class(
             viewer=viewer,
             parent=main_widget,
             font_manager=self._font_manager,
@@ -393,8 +417,8 @@ class QtViewer(QSplitter):
         return self._dockPerformance
 
     @property
-    def layer_to_visual(self) -> dict[Layer, VispyBaseLayer[Layer]]:
-        """Mapping of Napari layer to Vispy layer. Added for backward compatibility"""
+    def layer_to_visual(self) -> dict[Layer, Any]:
+        """Mapping of Napari layer to canvas visual. Added for backward compatibility"""
         return self.canvas.layer_to_visual
 
     def _leave_canvas(self) -> None:

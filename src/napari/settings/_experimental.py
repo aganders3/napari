@@ -14,6 +14,15 @@ from napari.utils.triangulation_backend import (
 )
 
 
+class RenderingBackend(StrEnum):
+    """
+    Enum for the canvas rendering backend.
+    """
+
+    vispy = 'vispy'
+    pygfx = 'pygfx'
+
+
 class PaletteFuzzySearch(StrEnum):
     """
     Enum for palette fuzzy search.
@@ -139,6 +148,18 @@ class ExperimentalSettings(EventedSettings):
             'dynamically (even when a single layer is selected).\n'
             'Happens by default with multiple layers.'
         ),
+    )
+
+    rendering_backend: RenderingBackend = Field(
+        default=RenderingBackend.vispy,
+        title='Rendering backend for new viewers',
+        description=(
+            "'vispy' is the default OpenGL backend.\n"
+            "'pygfx' is an experimental WebGPU backend and requires the optional\n"
+            "'napari-pygfx' package. If it is not installed, napari uses vispy.\n"
+            'Applies to viewers created after the change.'
+        ),
+        json_schema_extra={'requires_restart': True},
     )
 
     class NapariConfig:

@@ -92,6 +92,7 @@ _VERT = """
 uniform vec4 u_grid;  // x0, y0, cell size, half thickness of the boxes
 uniform vec4 u_anchor;  // the anchor: cell (i, j) and fraction of it
 uniform mat4 u_rel_to_render;  // plane - anchor -> render (clip)
+uniform vec2 u_span;  // cells per box (1, 1; the whole grid: walk)
 
 attribute vec2 a_corner;  // corner (0..3), top (1) or bottom (0)
 attribute vec4 a_tile;  // i, j (cells), first entry, number of entries
@@ -107,7 +108,8 @@ void main() {
     float u = (k < 0.5 || k > 2.5) ? 1.0 : 0.0;
     float v = k < 1.5 ? 1.0 : 0.0;
     // (relative to the anchor, see the fragment shader)
-    vec2 xy = (a_tile.xy + vec2(u, v) - u_anchor.xy - u_anchor.zw) * u_grid.z;
+    vec2 xy = (a_tile.xy + vec2(u, v) * u_span - u_anchor.xy - u_anchor.zw)
+        * u_grid.z;
     vec3 pos = vec3(xy, a_corner.y > 0.5 ? a_cell.z + u_grid.w
                                          : a_cell.y - u_grid.w);
     v_tile = a_tile;
@@ -131,6 +133,13 @@ uniform vec3 u_fb_anchor;  // the anchor in the framebuffer
 uniform vec4 u_anchor;  // the anchor: cell (i, j) and fraction of it
 uniform float u_dz;  // (framebuffer) depth step along the view rays
 uniform float u_tol;  // precision of the bounding boxes
+// Walk: one box around the grid, each ray steps through the cells (front
+// to back); the table of the cells, 2 texels per cell (i, j): first
+// entry, entries, first entry by plane down, covering shape; planes
+uniform float u_walk;
+uniform vec2 u_zrange;  // lowest and highest plane
+uniform sampler2D u_cells;
+uniform vec2 u_cells_shape;
 
 varying vec4 v_tile;
 varying vec3 v_cell;
@@ -197,22 +206,17 @@ float plane_side(float z, vec3 ro, vec3 rd, vec2 lo, vec2 hi) {
     return sign(along);
 }
 
-void main() {
-    // The view ray through the center of this pixel (from the pixel alone:
-    // the same in all the boxes that cover it), from the depth of the
-    // anchor, relative to it.
-    vec2 px = floor(gl_FragCoord.xy) + 0.5 - u_fb_anchor.xy;
-    vec3 ro = from_fb(vec3(px, 0.0));
-    vec3 far = from_fb(vec3(px, u_dz));
-    vec3 rd = (far - ro) * sign(u_dz);
-    g_t_far = length(rd) * sign(u_dz);
-    rd /= abs(g_t_far);
-    g_d_near = from_fb(vec3(px + vec2(1.0, 0.0), 0.0)) - ro;
-    g_d_far = from_fb(vec3(px + vec2(1.0, 0.0), u_dz)) - far;
+// The shapes of a cell (tile: i, j, first entry, entries; cellv: first
+// entry by plane down, lowest plane, covering shape), composited under
+// acc (premultiplied, front to back). True: opaque.
+vec3 g_ro;
+vec3 g_rd;
+bool do_cell(vec4 tile, vec3 cellv, inout vec4 acc, inout float t_hit) {
+    vec3 ro = g_ro;
+    vec3 rd = g_rd;
     float px_size0 = length(g_d_near);
-
     float s = u_grid.z;
-    vec2 lo = (floor(v_tile.xy + 0.5) - u_anchor.xy - u_anchor.zw) * s;
+    vec2 lo = (floor(tile.xy + 0.5) - u_anchor.xy - u_anchor.zw) * s;
     vec2 hi = lo + s;
     bool hits_plane = abs(rd.z) > 1e-6;
     // Seen from the top, only one box covers each pixel: some slack there
@@ -223,18 +227,18 @@ void main() {
 
     // A cell covered by a shape (the top one, of the only plane, with no
     // edges within reach): its fill where the ray hits it, if opaque.
-    if (v_cell.z >= 0.0 && hits_plane) {
-        float t = (v_cell.y - ro.z) / rd.z;
+    if (cellv.z >= 0.0 && hits_plane) {
+        float t = (cellv.y - ro.z) / rd.z;
         vec2 q = ro.xy + t * rd.xy;
         float eps = slack * px_at(t);
         if (all(greaterThanEqual(q, lo - eps)) && all(lessThan(q, hi + eps))) {
-            vec4 fill = fetch(4.0 * v_cell.z + 2.0);
+            vec4 fill = fetch(4.0 * cellv.z + 2.0);
             fill.a *= u_opacity;
             if (fill.a > 0.998) {
-                gl_FragColor = fill;
-                vec4 hit = u_rel_to_fb * vec4(ro + t * rd, 1.0);
-                gl_FragDepth = 0.5 * (hit.z / hit.w + u_fb_anchor.z) + 0.5;
-                return;
+                acc.rgb += (1.0 - acc.a) * fill.rgb;
+                acc.a = 1.0;
+                t_hit = min(t_hit, t);
+                return true;
             }
         }
     }
@@ -251,8 +255,8 @@ void main() {
     float d_cell = 0.0;
 
     // (front to back: the planes from the nearest)
-    float first = floor((rd.z >= 0.0 ? v_tile.z : v_cell.x) + 0.5);
-    float count = floor(v_tile.w + 0.5);
+    float first = floor((rd.z >= 0.0 ? tile.z : cellv.x) + 0.5);
+    float count = floor(tile.w + 0.5);
     if (count > 8.0 && plane_side(entry_z(first), ro, rd, lo, hi) < 0.0) {
         // (skip the planes before the cell: binary search)
         float a = 0.0;  // before
@@ -269,8 +273,6 @@ void main() {
         first += b;
         count -= b;
     }
-    vec4 acc = vec4(0.0);  // premultiplied, front to back
-    float t_hit = 1e30;
     for (int ke = 0; ke < MAX_ENTRIES; ke++) {
         if (float(ke) >= count) break;
         vec4 ent = fetch(first + float(ke));
@@ -400,6 +402,94 @@ void main() {
             || abs(t_plane - t_ray) <= u_grid.w + px_size);
         t_hit = min(t_hit, at_plane ? t_plane : t_ray);
         if (acc.a > 0.998) break;
+    }
+    return acc.a > 0.998;
+}
+
+void main() {
+    // The view ray through the center of this pixel (from the pixel alone:
+    // the same in all the boxes that cover it), from the depth of the
+    // anchor, relative to it.
+    vec2 px = floor(gl_FragCoord.xy) + 0.5 - u_fb_anchor.xy;
+    vec3 ro = from_fb(vec3(px, 0.0));
+    vec3 far = from_fb(vec3(px, u_dz));
+    vec3 rd = (far - ro) * sign(u_dz);
+    g_t_far = length(rd) * sign(u_dz);
+    rd /= abs(g_t_far);
+    g_d_near = from_fb(vec3(px + vec2(1.0, 0.0), 0.0)) - ro;
+    g_d_far = from_fb(vec3(px + vec2(1.0, 0.0), u_dz)) - far;
+    g_ro = ro;
+    g_rd = rd;
+
+    vec4 acc = vec4(0.0);  // premultiplied, front to back
+    float t_hit = 1e30;
+    if (u_walk < 0.5) {
+        do_cell(v_tile, v_cell, acc, t_hit);
+    } else {
+        // the ray in cells (from the grid origin), and its part in the box
+        float s = u_grid.z;
+        vec2 a0 = u_anchor.xy + u_anchor.zw;
+        vec2 n = u_cells_shape * vec2(0.5, 1.0);
+        vec2 o = ro.xy / s + a0;
+        vec2 d = rd.xy / s;
+        float t0 = -1e30;
+        float t1 = 1e30;
+        // (not behind the near plane: the eye, in perspective)
+        vec3 near = from_fb(vec3(px, -1.0 - u_fb_anchor.z));
+        t0 = dot(near - ro, rd);
+        for (int ax = 0; ax < 2; ax++) {
+            float oa = ax == 0 ? o.x : o.y;
+            float da = ax == 0 ? d.x : d.y;
+            float na = ax == 0 ? n.x : n.y;
+            if (abs(da) < 1e-12) {
+                if (oa < 0.0 || oa > na) discard;
+            } else {
+                float ta = (0.0 - oa) / da;
+                float tb = (na - oa) / da;
+                t0 = max(t0, min(ta, tb));
+                t1 = min(t1, max(ta, tb));
+            }
+        }
+        float w = u_grid.w;
+        if (abs(rd.z) > 1e-12) {
+            float ta = (u_zrange.x - w - ro.z) / rd.z;
+            float tb = (u_zrange.y + w - ro.z) / rd.z;
+            t0 = max(t0, min(ta, tb));
+            t1 = min(t1, max(ta, tb));
+        }
+        if (t0 > t1) discard;
+        vec2 c = clamp(floor(o + t0 * d), vec2(0.0), n - 1.0);
+        vec2 st = vec2(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0);
+        vec2 inv = 1.0 / max(abs(d), vec2(1e-20));
+        // t of the next boundary of each axis
+        vec2 tm = ((c + max(st, 0.0)) - o) * st * inv;
+        float t_in = t0;
+        for (int it = 0; it < 4096; it++) {
+            float t_out = min(min(tm.x, tm.y), t1);
+            vec4 a = texture2D(u_cells,
+                (vec2(2.0 * c.x, c.y) + 0.5) / u_cells_shape);
+            if (a.y > 0.5) {
+                vec4 b = texture2D(u_cells,
+                    (vec2(2.0 * c.x + 1.0, c.y) + 0.5) / u_cells_shape);
+                // (the ray in this column: within the planes?)
+                float za = ro.z + t_in * rd.z;
+                float zb = ro.z + t_out * rd.z;
+                if (max(za, zb) >= b.x - w && min(za, zb) <= b.y + w) {
+                    if (do_cell(vec4(c, a.xy), vec3(a.z, b.x, a.w), acc, t_hit))
+                        break;
+                }
+            }
+            if (t_out >= t1) break;
+            if (tm.x < tm.y) {
+                c.x += st.x;
+                tm.x += inv.x;
+            } else {
+                c.y += st.y;
+                tm.y += inv.y;
+            }
+            if (c.x < 0.0 || c.y < 0.0 || c.x >= n.x || c.y >= n.y) break;
+            t_in = t_out;
+        }
     }
     if (acc.a <= 1.0 / 512.0) discard;
     gl_FragColor = vec4(acc.rgb / acc.a, acc.a);
@@ -964,6 +1054,9 @@ class _TileSet:
         self._tile_data = np.zeros((0, 8), np.float32)
         self._tile_order = None
         self._view = ('dir', 1, 1)
+        self._box_tile = self._box_cell = None
+        self._span = (1.0, 1.0)
+        self._walk = False
         self._geom = _Geom(np.zeros((0, 2)), np.zeros(0), np.zeros(0, int))
         self._closed = np.zeros(0, bool)
         self._hw = np.zeros(0)
@@ -1390,6 +1483,31 @@ class _TileSet:
             float(rec['reach'].max(initial=0.0)) + 1e-6 * g['s'],
         )
         lv = rec['cells']
+        n_i, n_j = g['n']
+        table = np.zeros((n_j, n_i, 2, 4), np.float32)
+        ij = lv[:, :2].astype(np.int64)
+        table[ij[:, 1], ij[:, 0], 0] = lv[:, [2, 3, 4, 7]]
+        table[ij[:, 1], ij[:, 0], 1, :2] = lv[:, 5:7]
+        rec['table'] = gloo.Texture2D(
+            table.reshape(n_j, 2 * n_i, 4),
+            internalformat='rgba32f',
+            interpolation='nearest',
+        )
+        p['u_cells'] = rec['table']
+        p['u_cells_shape'] = (2 * n_i, n_j)
+        zlo = float(lv[:, 5].min(initial=0.0))
+        zhi = float(lv[:, 6].max(initial=0.0))
+        self._box_tile = gloo.VertexBuffer(
+            np.zeros((1, 4), np.float32), divisor=1
+        )
+        self._box_cell = gloo.VertexBuffer(
+            np.array([[0, zlo, zhi, -1]], np.float32), divisor=1
+        )
+        self._span = (float(n_i), float(n_j))
+        # several planes: one box, the rays walk the cells (one fragment per
+        # pixel; boxes per cell overlap along the rays in 3D)
+        self._walk = zlo != zhi
+        p['u_zrange'] = (zlo, zhi)
         self.stats = {
             'level': rec['level'],
             'verts': int(rec['geom'].length.sum()),
@@ -1638,14 +1756,14 @@ class ShapesTilesVisual(Visual):
     def _prepare_transforms(self, view) -> None:
         """The transforms are uniforms, relative to the view: see draw."""
 
-    def _front_face(self, tiles, plane_to_render):
+    def _front_face(self, tiles, plane_to_render, flip=False):
         """Front face of the boxes (the plane and the transforms may flip
         them)."""
         eps = 1e-3 * tiles._scale
         pts = tiles._center + np.vstack([np.zeros(3), np.eye(3) * eps])
         mapped = _project(plane_to_render, pts)
         det = np.linalg.det(mapped[1:] - mapped[0])
-        return 'cw' if det > 0 else 'ccw'
+        return 'cw' if (det > 0) != flip else 'ccw'
 
     def _set(self, name, value):
         """Set a uniform or buffer of the program, if changed (the same
@@ -1695,16 +1813,25 @@ class ShapesTilesVisual(Visual):
             for _, plane_to_fb, tiles in sorted(todo, key=lambda t: t[0]):
                 for name, value in tiles.uniforms.items():
                     self._set(name, value)
-                self._set('a_tile', tiles._tile_vbo)
-                self._set('a_cell', tiles._cell_vbo)
+                if tiles._walk:
+                    self._set('a_tile', tiles._box_tile)
+                    self._set('a_cell', tiles._box_cell)
+                    p['u_span'] = tiles._span
+                    p['u_walk'] = 1.0
+                else:
+                    self._set('a_tile', tiles._tile_vbo)
+                    self._set('a_cell', tiles._cell_vbo)
+                    p['u_span'] = (1.0, 1.0)
+                    p['u_walk'] = 0.0
                 rel = tiles.view_uniforms(plane_to_fb, fb_to_render, center_fb)
                 for name, value in rel.items():
                     p[name] = value
                 # (every draw: napari sets the whole state, for the blending)
                 self.update_gl_state(
                     cull_face=True,
+                    # (walk: the back faces, one per pixel, eye inside too)
                     front_face=self._front_face(
-                        tiles, fb_to_render @ plane_to_fb
+                        tiles, fb_to_render @ plane_to_fb, flip=tiles._walk
                     ),
                     depth_func='lequal',
                 )

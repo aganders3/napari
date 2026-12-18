@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
     from qtpy.QtCore import QEvent, Qt, pyqtBoundSignal
-    from qtpy.QtGui import QCursor, QImage
+    from qtpy.QtGui import QCursor, QImage, QKeyEvent
     from vispy.app.backends._qt import CanvasBackendDesktop
     from vispy.app.canvas import DrawEvent, MouseEvent, ResizeEvent
     from vispy.scene import Node
@@ -1435,6 +1435,26 @@ class VispyCanvas:
         max_depth = 2.0 / (10.0 * np.finfo(np.float32).eps)
         for camera in (self.camera, *self.grid_cameras):
             camera._3D_camera.depth_value = min(128 * diameter, max_depth)
+
+    def dispatch_key_press(self, event: QKeyEvent) -> None:
+        """Send a Qt key press from outside the canvas to napari's key bindings.
+
+        Used by widgets that hold focus around the canvas (``QtViewer``, the
+        main window) so they don't need to know how the backend converts
+        and emits key events.
+        """
+        self._scene_canvas._backend._keyEvent(
+            self._scene_canvas.events.key_press, event
+        )
+
+    def dispatch_key_release(self, event: QKeyEvent) -> None:
+        """Send a Qt key release from outside the canvas to napari's key bindings.
+
+        See :meth:`dispatch_key_press`.
+        """
+        self._scene_canvas._backend._keyEvent(
+            self._scene_canvas.events.key_release, event
+        )
 
     def enable_dims_play(self, *args: Any) -> None:
         """Enable playing of animation. False if awaiting a draw event"""

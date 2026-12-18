@@ -9,9 +9,13 @@ from napari._vispy.layers.base import VispyBaseLayer
 from napari._vispy.utils.gl import BLENDING_MODES
 from napari._vispy.utils.text import _has_visible_text, update_text
 from napari._vispy.visuals.shapes import ShapesVisual
+from napari.layers.shapes._shapes_models.shape import path_plane
 from napari.settings import get_settings
 from napari.utils.events import disconnect_events
 from napari.utils.shapes_renderer import ShapesRenderer, get_renderer
+
+# (bricks, a 2D view of nD shapes: the opacity at the ends of a thick slice)
+_SLAB_FADE = 0.75
 
 if typing.TYPE_CHECKING:
     from napari._vispy.utils.qt_font import FontInfo
@@ -97,7 +101,20 @@ class VispyShapesLayer(VispyBaseLayer):
         self.node.shape_faces.visible = False
 
     def _set_tile_data(self) -> None:
-        """Draw the shapes from their outlines ('tiles' renderer)."""
+        """Draw the shapes from their outlines ('tiles' or 'bricks'
+        renderer)."""
+        if get_renderer() == ShapesRenderer.bricks:
+            self.node.shape_tiles.set_planes([])
+            self._set_brick_data()
+            return
+        self.node.shape_bricks.set_planes([])
+        planes, lines = self._displayed_planes()
+        self.node.shape_tiles.set_planes(planes)
+        self._set_edge_data(lines)
+
+    def _displayed_planes(self):
+        """The planes of the displayed shapes (as for set_planes), and the
+        shapes that are not in a plane."""
         data_view = self.layer._data_view
         displayed = data_view._displayed
         shapes = data_view.shapes
@@ -124,22 +141,85 @@ class VispyShapesLayer(VispyBaseLayer):
             (key, *self._plane_data(key, ks, offsets))
             for key, (ks, offsets) in stacks.items()
         ]
-        # (bricks: the shapes in 3D, in any planes, in one grid)
-        bricks = not flat and get_renderer() == ShapesRenderer.bricks
-        self.node.shape_tiles.set_planes([] if bricks else planes)
-        self.node.shape_bricks.set_planes(planes if bricks else [])
-        self._set_edge_data(lines)
+        return planes, lines
 
-    def _plane_data(self, key, indices, offsets=None):
+    def _set_brick_data(self) -> None:
+        """Draw the shapes in bricks: in 3D, the displayed shapes; in 2D
+        (nD shapes), all those in the slice of the other dims, in 3D (the last
+        dim not displayed is the depth), cut to the slab of the slice."""
+        layer = self.layer
+        bricks = self.node.shape_bricks
+        sl = layer._slice_input
+        if sl.ndisplay == 3 or layer.ndim == 2:
+            planes, lines = self._displayed_planes()
+            bricks.set_slab(None, flat_view=sl.ndisplay == 2)
+            bricks.set_planes(planes)
+            self._set_edge_data(lines)
+            return
+        data_view = layer._data_view
+        shapes = data_view.shapes
+        order = list(sl.order)
+        dims3 = (order[-3], *order[-2:])
+        others = order[:-3]
+        point, m_left, m_right = layer._data_slice.as_array()
+        low, high = point - m_left, point + m_right
+        thin = np.isclose(low, high)
+        low[thin] -= 0.5
+        high[thin] += 0.5
+        indices = []
+        paths = {}
+        for i in data_view._z_order:
+            shape = shapes[i]
+            box = shape._bounding_box
+            if others and not (
+                np.all(box[0, others] >= low[others])
+                and np.all(box[1, others] <= high[others])
+            ):
+                continue
+            # (x, y, z: the depth; cached, so unchanged shapes are not
+            # rebuilt)
+            path = shape._outline_in(dims3[::-1])
+            if len(path) < 2:
+                continue
+            indices.append(i)
+            paths[i] = path
+        stacks, lines = _group_by_plane(data_view, indices, paths)
+        planes = [
+            (key, *self._plane_data(key, ks, offsets, paths))
+            for key, (ks, offsets) in stacks.items()
+        ]
+        d = dims3[0]
+        bricks.set_slab(
+            (0.0, 0.0, 1.0),
+            low[d],
+            high[d],
+            fade=0.0 if thin[d] else _SLAB_FADE,
+            flat_view=True,
+        )
+        bricks.set_planes(planes)
+        # (shapes not in a plane: as before, the ones in the slice)
+        displayed = data_view._displayed
+        self._set_edge_data(
+            [i for i in lines if len(displayed) and displayed[i]]
+        )
+
+    def _plane_data(self, key, indices, offsets=None, paths3=None):
         """The matrix (planes -> visual) and data of the shapes in a stack of
-        parallel planes (offsets: of the plane of each shape)."""
+        parallel planes (offsets: of the plane of each shape; paths3: their
+        outlines (x, y, z), default: the displayed ones)."""
         data_view = self.layer._data_view
         shapes = [data_view.shapes[i] for i in indices]
+        if paths3 is None:
+            outlines = [s._edge_path[:, ::-1] for s in shapes]
+            sources = [s._edge_path for s in shapes]
+        else:
+            outlines = [paths3[i] for i in indices]
+            sources = outlines
         z = None
         if key is None:
             # 2D: (x, y) = (column, row)
             matrix = np.eye(4)
-            paths = [s._edge_path[:, ::-1] for s in shapes]
+            paths = outlines
         else:
             # (from the middle plane)
             offsets = np.asarray(offsets, dtype=float)
@@ -148,8 +228,7 @@ class VispyShapesLayer(VispyBaseLayer):
             matrix = _plane_matrix((key, base))
             inv = np.linalg.inv(matrix)
             paths = [
-                (s._edge_path[:, ::-1] @ inv[:3, :3].T + inv[:3, 3])[:, :2]
-                for s in shapes
+                (path @ inv[:3, :3].T + inv[:3, 3])[:, :2] for path in outlines
             ]
         fill = data_view.face_color[indices]
         fill[[not s._filled for s in shapes]] = 0
@@ -160,7 +239,7 @@ class VispyShapesLayer(VispyBaseLayer):
             'edge_color': data_view.edge_color[indices],
             'edge_width': np.array([s.edge_width for s in shapes]),
             # (edits: only the shapes whose outline changed are rebuilt)
-            'sources': [s._edge_path for s in shapes],
+            'sources': sources,
             'z': z,
         }
         return matrix, data
@@ -359,9 +438,10 @@ def _plane_matrix(key) -> np.ndarray:
     return m
 
 
-def _group_by_plane(data_view, indices):
+def _group_by_plane(data_view, indices, paths3=None):
     """Group the (3D displayed) shapes by the orientation of their plane:
-    stacks of parallel planes (drawn together).
+    stacks of parallel planes (drawn together). paths3: their outlines (x, y,
+    z), by index (default: the displayed ones).
 
     Returns {orientation: (shape indices (in z order), offset of the plane of
     each)} (an axis or a normal and offsets as in _plane_matrix) and the
@@ -370,25 +450,28 @@ def _group_by_plane(data_view, indices):
     stacks: dict = {}
     lines = []
     for i in indices:
-        shape = data_view.shapes[i]
         # (x, y, z)
-        path = np.asarray(shape._edge_path, dtype=float)[:, ::-1]
+        path = np.asarray(
+            data_view.shapes[i]._edge_path[:, ::-1]
+            if paths3 is None
+            else paths3[i],
+            dtype=float,
+        )
         flat = np.flatnonzero(np.ptp(path, axis=0) == 0)
         if len(flat) == 1 or (len(flat) > 1 and len(path) > 1):
             a = int(flat[-1] if len(flat) == 1 else flat[0])
             key = (a, float(path[0, a]))
         else:
-            plane = shape._plane()
+            plane = path_plane(path)
             if plane is None:
                 lines.append(i)
                 continue
             point, normal = plane
-            normal = normal[::-1]  # (x, y, z)
             # one orientation for the normals of a plane
             k = np.argmax(np.abs(normal))
             normal = normal * np.sign(normal[k])
             normal = tuple(np.round(normal, 6))
-            key = (normal, round(float(np.dot(point[::-1], normal)), 6))
+            key = (normal, round(float(np.dot(point, normal)), 6))
         ks, offsets = stacks.setdefault(key[0], ([], []))
         ks.append(i)
         offsets.append(key[1])

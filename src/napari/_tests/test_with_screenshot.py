@@ -797,6 +797,48 @@ def test_shapes_fill_edge_and_order(make_napari_viewer, renderer):
 
 @skip_on_win_ci
 @skip_local_popups
+@pytest.mark.parametrize('renderer', ['tiles', 'bricks'])
+def test_shapes_cut_by_the_slice(make_napari_viewer, renderer):
+    """In a 2D view of 3D shapes, bricks draw the cut of a shape across the
+    slice: a square standing edge-on (in the plane x = 50) is a line at the
+    slice z = 60. Tiles only draw shapes in the slice (none here)."""
+    from napari.settings import get_settings
+
+    get_settings().experimental.shapes_renderer = renderer
+    viewer = make_napari_viewer(show=True)
+    a = np.array([[50, 20, 20], [50, 20, 80], [50, 80, 80], [50, 80, 20]])
+    b = np.array([[20, 20, 50], [20, 80, 50], [80, 80, 50], [80, 20, 50]])
+    layer = viewer.add_shapes(
+        [a, b],
+        shape_type='polygon',
+        face_color=['red', 'blue'],
+        edge_width=0,
+        opacity=1,
+    )
+    viewer.dims.set_point(0, 60)
+    viewer.reset_view()
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+    canvas = viewer.window._qt_viewer.canvas
+    node = canvas.layer_to_visual[layer].node
+    scale = screenshot.shape[0] / canvas.size[0]
+
+    def pixel(row, col):
+        c, r = node.get_transform('visual', 'canvas').map([col, row, 0])[:2]
+        return screenshot[int(r * scale), int(c * scale), :3]
+
+    # (along the cut, at any row of the square; nothing beside it)
+    on_line = np.array([pixel(row, 50) for row in (30, 50, 70)])
+    beside = np.array([pixel(row, 40) for row in (30, 50, 70)])
+    np.testing.assert_array_equal(beside, 0)
+    if renderer == 'bricks':
+        assert np.all(on_line[:, 2] > 100)
+        assert np.all(on_line[:, 0] == 0)
+    else:
+        np.testing.assert_array_equal(on_line, 0)
+
+
+@skip_on_win_ci
+@skip_local_popups
 @pytest.mark.parametrize(('offset', 'pixel'), [(1e4, 1e-5), (1e6, 1e-3)])
 def test_shapes_precision_far_from_origin(make_napari_viewer, offset, pixel):
     """Shapes far from the origin stay exact when zoomed in a lot (tiles

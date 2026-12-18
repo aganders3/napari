@@ -32,6 +32,11 @@ _TEX_WIDTH = 4096
 _BRICKS = 32  # along the longest side
 _MAX_K = 16  # contributions sorted per brick
 _PAD = 0.05  # room around the shapes for edits (of their size)
+_ANISO = True  # stacks of planes: bricks one plane thick, and by density
+_EDGES = 8  # (stacks) edges per brick, in each plane
+_MAX_BRICKS = 1 << 21
+# texels of data (indices are float32: exact below 2**24)
+_MAX_TEXELS = 1 << 23
 
 _VERT = """
 uniform vec3 u_lo;
@@ -52,11 +57,13 @@ uniform sampler2D u_data;
 uniform vec2 u_tex_shape;
 uniform sampler2D u_bricks;
 uniform vec2 u_bricks_shape;
-uniform vec3 u_g0;
-uniform float u_b;
+// the anchor (the origin of rays and positions here): in brick u_ca (exact),
+// at u_fa in it
+uniform vec3 u_ca;
+uniform vec3 u_fa;
+uniform vec3 u_b;  // the size of a brick (x, y, z)
 uniform vec3 u_n;
-// relative to the anchor (the center of the grid): visual - anchor <->
-// framebuffer - the anchor's
+// relative to the anchor: visual - anchor <-> framebuffer - the anchor's
 uniform mat4 u_fb_to_vis;
 uniform mat4 u_vis_to_fb;
 uniform vec3 u_fb_anchor;
@@ -67,17 +74,42 @@ uniform float u_margin;  // of the lists, beyond the half widths
 uniform sampler2D u_coarse;
 uniform vec2 u_coarse_shape;
 uniform vec3 u_nc;
+// a slab (if u_slab.w > 0.5): its axis (unit), its range along it (from the
+// anchor); hits fade by u_fade from its middle to its ends
+uniform vec4 u_slab;
+uniform vec2 u_slab_range;
+uniform float u_fade;
+// a stack of planes normal to an axis (if u_stack.w > 0.5): each brick has
+// the range of its planes along it; the widest stroke
+uniform vec4 u_stack;
+uniform float u_hw_max;
+// the depth of all the fragments (framebuffer z; > 1.5: of their hits)
+uniform float u_flat_depth;
 
 const int MAX_K = %(max_k)d;
 
-// u_data: shapes (5 texels: origin, half width; x axis, closed; y axis,
-// reach; fill; edge), segments (ax, ay, bx, by, in the shape's plane),
-// entries (2 texels: +-(shape + 1) (negative: the reference point is
-// inside), first segment, segments; the reference point in the plane)
+// u_data: shapes (5 texels: -, half width; x axis, closed; y axis, reach;
+// fill; edge), segments (ax, ay, bx, by, in the shape's plane, from the
+// entry's reference point), entries (2 texels: +-(shape + 1) (negative: the
+// reference point is inside), first segment, segments; the reference point
+// (the brick center projected onto the plane), from the brick center)
 vec4 fetch(float i) {
     float row = floor(i / u_tex_shape.x);
     float col = i - row * u_tex_shape.x;
     return texture2D(u_data, (vec2(col, row) + 0.5) / u_tex_shape);
+}
+
+// the bricks and the blocks: one texel each, in rows (linear index)
+vec4 fetch_brick(float i) {
+    float row = floor(i / u_bricks_shape.x);
+    float col = i - row * u_bricks_shape.x;
+    return texture2D(u_bricks, (vec2(col, row) + 0.5) / u_bricks_shape);
+}
+
+float fetch_block(float i) {
+    float row = floor(i / u_coarse_shape.x);
+    float col = i - row * u_coarse_shape.x;
+    return texture2D(u_coarse, (vec2(col, row) + 0.5) / u_coarse_shape).x;
 }
 
 vec3 from_fb(vec3 d) {
@@ -112,7 +144,7 @@ void main() {
     float t_far = dot(from_fb(vec3(px, 1.0 - u_fb_anchor.z)) - ro, rd);
 
     // the ray in bricks, and its part in the grid
-    vec3 o = (ro - u_g0) / u_b;
+    vec3 o = ro / u_b + u_ca + u_fa;
     vec3 d = rd / u_b;
     float t0 = t_near;
     float t1 = t_far;
@@ -127,6 +159,26 @@ void main() {
             float tb = (na - oa) / da;
             t0 = max(t0, min(ta, tb));
             t1 = min(t1, max(ta, tb));
+        }
+    }
+    // and in the slab
+    bool slab = u_slab.w > 0.5;
+    float ts0 = -1e30;
+    float ts1 = 1e30;
+    float s_mid = 0.5 * (u_slab_range.x + u_slab_range.y);
+    float s_half = max(0.5 * (u_slab_range.y - u_slab_range.x), 1e-30);
+    if (slab) {
+        float sa = dot(u_slab.xyz, rd);
+        float s0 = dot(u_slab.xyz, ro);
+        if (abs(sa) < 1e-12) {
+            if (s0 < u_slab_range.x || s0 > u_slab_range.y) discard;
+        } else {
+            float ta = (u_slab_range.x - s0) / sa;
+            float tb = (u_slab_range.y - s0) / sa;
+            ts0 = min(ta, tb);
+            ts1 = max(ta, tb);
+            t0 = max(t0, ts0);
+            t1 = min(t1, ts1);
         }
     }
     if (t0 >= t1) discard;
@@ -150,8 +202,7 @@ void main() {
         vec3 blk = floor(c * 0.25);
         if (blk != cblk) {
             cblk = blk;
-            coarse_n = texture2D(u_coarse, (vec2(blk.x, blk.y + u_nc.y * blk.z)
-                + 0.5) / u_coarse_shape).x;
+            coarse_n = fetch_block((blk.z * u_nc.y + blk.y) * u_nc.x + blk.x);
         }
         if (coarse_n < 0.5) {
             vec3 b_lo = blk * 4.0;
@@ -175,32 +226,47 @@ void main() {
             continue;
         }
         float t_out = min(min(tm.x, tm.y), min(tm.z, t1));
-        vec4 bk = texture2D(u_bricks,
-            (vec2(c.x, c.y + u_n.y * c.z) + 0.5) / u_bricks_shape);
+        vec4 bk = fetch_brick((c.z * u_n.y + c.y) * u_n.x + c.x);
+        // the brick center, from the anchor
+        vec3 bc = (c + 0.5 - u_ca - u_fa) * u_b;
         int nk = 0;
         float cnt = floor(bk.y + 0.5);
+        if (u_stack.w > 0.5 && cnt > 0.0) {
+            // (a stack: the ray too far from the planes of the brick)
+            float zc = dot(u_stack.xyz, bc);
+            float za = dot(u_stack.xyz, ro + t_in * rd) - zc;
+            float zb = dot(u_stack.xyz, ro + t_out * rd) - zc;
+            float gap = max(bk.z - max(za, zb), min(za, zb) - bk.w);
+            if (gap > u_hw_max + 1.5 * px_at(t_out)) cnt = 0.0;
+        }
         for (int e = 0; e < 256; e++) {
             if (float(e) >= cnt) break;
             float ei = bk.x + 2.0 * float(e);
             vec4 ent = fetch(ei);
+            vec3 R = bc + fetch(ei + 1.0).xyz;
             float shape = floor(abs(ent.x) + 0.5) - 1.0;
             float sh = 5.0 * shape;
             vec4 s0 = fetch(sh);
             vec4 s1 = fetch(sh + 1.0);
             vec4 s2 = fetch(sh + 2.0);
-            vec3 O = s0.xyz;
             vec3 UX = s1.xyz;
             vec3 UY = s2.xyz;
             vec3 N = cross(UX, UY);
             float hw0 = s0.w;
             float dn = dot(N, rd);
-            float tp = abs(dn) > 1e-9 ? dot(N, O - ro) / dn : 1e30;
-            bool home = tp >= t_in && tp < t_out;
+            float tp = abs(dn) > 1e-9 ? dot(N, R - ro) / dn : 1e30;
+            // the fill point: the plane hit, or (a slab) the point of the
+            // ray in the slab nearest to the plane
+            float tq = tp;
+            if (slab) {
+                tq = abs(dn) > 1e-6 ? clamp(tp, ts0, ts1) : 0.5 * (ts0 + ts1);
+            }
+            bool home = tq >= t_in && tq < t_out;
             if (!home) {
                 // the ray in the brick, all on one side of the plane, too
                 // far for a stroke
-                float s_in = dot(N, ro + t_in * rd - O);
-                float s_out = dot(N, ro + t_out * rd - O);
+                float s_in = dot(N, ro + t_in * rd - R);
+                float s_out = dot(N, ro + t_out * rd - R);
                 float px_far = px_at(t_out);
                 if (s_in * s_out > 0.0
                     && min(abs(s_in), abs(s_out)) > hw0 + px_far) continue;
@@ -212,13 +278,27 @@ void main() {
             bool do_fill = home && s1.w > 0.5 && fill.a > 0.0;
             bool do_stroke = hw0 > 0.0 && edge.a > 0.0;
             if (!do_fill && !do_stroke) continue;
-            float pxs = px_at(home ? tp : 0.5 * (t_in + t_out));
-            float hw = max(hw0, 0.5 * pxs);
-            vec3 rel = ro - O;
+            float pxs = px_at(home ? tq : 0.5 * (t_in + t_out));
+            // (off the plane, in a slab: covered by the distance to it, on
+            // the screen; edge-on cuts at least a pixel wide)
+            float cover = 1.0;
+            if (do_fill && tq != tp) {
+                float sd = abs(dot(N, ro + tq * rd - R));
+                float sn = sqrt(max(1.0 - dn * dn, 1e-12));
+                cover = clamp(1.5 - sd / (sn * pxs), 0.0, 1.0);
+                do_fill = cover > 0.0;
+                if (!do_fill && !do_stroke) continue;
+            }
+            vec3 rel = ro - R;
             vec3 rop = vec3(dot(rel, UX), dot(rel, UY), dot(rel, N));
             vec3 rdp = vec3(dot(rd, UX), dot(rd, UY), dn);
-            vec2 p = rop.xy + tp * rdp.xy;
-            vec2 ref = fetch(ei + 1.0).xy;
+            vec2 p = rop.xy + tq * rdp.xy;
+            // (the reference point is the origin of the segments)
+            vec2 ref = vec2(0.0);
+            // the plane along the slab axis (strokes are cut to the slab)
+            float sR = dot(u_slab.xyz, R);
+            float aux = dot(u_slab.xyz, UX);
+            float auy = dot(u_slab.xyz, UY);
             bool inside = ent.x < 0.0;
             float d2p = 1e30;
             float dray = 1e30;
@@ -243,21 +323,37 @@ void main() {
                     d2p = min(d2p, dot(dv, dv));
                 }
                 if (do_stroke) {
+                    float q_lo = 0.0;
+                    float q_hi = 1.0;
+                    if (slab) {
+                        float da = sR + a.x * aux + a.y * auy;
+                        float de = ev.x * aux + ev.y * auy;
+                        if (abs(de) > 1e-12) {
+                            float qa = (u_slab_range.x - da) / de;
+                            float qb = (u_slab_range.y - da) / de;
+                            q_lo = max(q_lo, min(qa, qb));
+                            q_hi = min(q_hi, max(qa, qb));
+                        } else if (da < u_slab_range.x || da > u_slab_range.y) {
+                            q_hi = -1.0;
+                        }
+                    }
+                    if (q_lo > q_hi) continue;
                     vec3 A = vec3(a, 0.0);
                     vec3 E = vec3(ev, 0.0);
                     vec3 w0 = rop - A;
                     float re = dot(rdp, E);
                     float den = ee - re * re;
                     float sq = den > 1e-9 * ee
-                        ? clamp((dot(E, w0) - re * dot(rdp, w0)) / den, 0.0, 1.0)
-                        : 0.0;
+                        ? clamp((dot(E, w0) - re * dot(rdp, w0)) / den, q_lo, q_hi)
+                        : q_lo;
                     vec3 q = A + sq * E;
                     float t = dot(q - rop, rdp);
                     float dist = length(rop + t * rdp - q);
                     // a point of the stroke at the plane: the brick of the
                     // plane hit (with the fill); else the brick of t
                     // (within the margin: that brick lists this edge)
-                    bool at_plane = abs(t - tp) <= u_margin;
+                    bool at_plane = abs(t - tq) <= u_margin;
+                    t = clamp(t, t0, t1);
                     bool mine = at_plane ? home : (t >= t_in && t < t_out);
                     if (mine && dist < dray) {
                         dray = dist;
@@ -268,7 +364,8 @@ void main() {
             float fill_a = 0.0;
             if (do_fill) {
                 float dd = sqrt(d2p);
-                fill_a = fill.a * clamp(0.5 - (inside ? -dd : dd) / pxs, 0.0, 1.0);
+                fill_a = fill.a * cover
+                    * clamp(0.5 - (inside ? -dd : dd) / pxs, 0.0, 1.0);
             }
             float edge_a = 0.0;
             if (do_stroke) {
@@ -280,7 +377,13 @@ void main() {
             float a = edge_a + (1.0 - edge_a) * fill_a;
             if (a <= 0.0) continue;
             vec3 rgb = edge_a * edge.rgb + (1.0 - edge_a) * fill_a * fill.rgb;
-            float tt = fill_a > 0.0 ? tp : tray;
+            float tt = fill_a > 0.0 ? tq : tray;
+            if (slab && u_fade > 0.0) {
+                float sd = abs(dot(u_slab.xyz, ro + tt * rd) - s_mid);
+                float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
+                a *= f;
+                rgb *= f;
+            }
             // insert by depth (ties: the shape on top first)
             int j = nk;
             for (int jj = 0; jj < MAX_K; jj++) {
@@ -326,10 +429,23 @@ void main() {
     }
     if (acc.a <= 1.0 / 512.0) discard;
     gl_FragColor = vec4(acc.rgb / acc.a, acc.a);
-    vec4 hit = u_vis_to_fb * vec4(ro + t_hit * rd, 1.0);
-    gl_FragDepth = 0.5 * (hit.z / hit.w + u_fb_anchor.z) + 0.5;
+    if (u_flat_depth > 1.5) {
+        vec4 hit = u_vis_to_fb * vec4(ro + t_hit * rd, 1.0);
+        gl_FragDepth = 0.5 * (hit.z / hit.w + u_fb_anchor.z) + 0.5;
+    } else {
+        gl_FragDepth = 0.5 * u_flat_depth + 0.5;
+    }
 }
 """
+
+
+def _rows(a):
+    """(n, 4) texels -> rows of at most _TEX_WIDTH (zero padded)."""
+    w = min(len(a), _TEX_WIDTH) or 1
+    h = -(-len(a) // w) or 1
+    out = np.zeros((h * w, 4), np.float32)
+    out[: len(a)] = a
+    return out.reshape(h, w, 4)
 
 
 def _frag():
@@ -354,21 +470,73 @@ def _seg_dist3(c, a, b):
     return np.linalg.norm(c - a - t[:, None] * e, axis=1)
 
 
-def make_grid(v3, hw, margin_frac=0.125, n_long=_BRICKS):
-    """Bricks (size b, from g0, n along x, y, z) around points v3, with
-    room for edits (_PAD)."""
+def make_grid(
+    v3,
+    hw,
+    margin_frac=0.125,
+    n_long=_BRICKS,
+    stack=None,
+    n_edges=0,
+    coarsen=1.0,
+):
+    """Bricks (size b (x, y, z), from g0, n along x, y, z) around points v3,
+    with room for edits (_PAD).
+
+    stack: (axis, offsets) of shapes in planes normal to an axis: bricks one
+    plane spacing thick along it (at most as thick as wide), the planes in
+    their middle (a 2D view along the axis then meets one plane per brick),
+    and across it, narrower bricks for more edges per plane (about _EDGES
+    per brick). coarsen: wider bricks (across a stack, else all).
+    """
     lo3, hi3 = v3.min(0), v3.max(0)
     size = float((hi3 - lo3).max()) or 1.0
     pad = _PAD * size
-    b = size / n_long
+    b0 = size / n_long
+    b = np.full(3, b0 * (1.0 if stack is not None else coarsen))
     # (at least the widest stroke: see the ownership of strokes in _FRAG)
-    margin = max(margin_frac * b, 2.0 * float(np.max(hw, initial=0.0)))
+    margin = max(margin_frac * b0, 2.0 * float(np.max(hw, initial=0.0)))
     rmax = float(np.max(hw, initial=0.0)) + margin
     g0 = lo3 - pad - rmax - 1e-6 * size
-    n = np.maximum(
-        np.ceil((hi3 + pad + rmax + 1e-6 * size - g0) / b), 1
-    ).astype(np.int64)
-    return {'g0': g0, 'b': b, 'n': n, 'margin': margin}
+    if stack is not None:
+        k, offsets = stack
+        u = np.unique(np.round(np.asarray(offsets, np.float64), 9))
+        if len(u) > 1:
+            b[k] = float(np.clip(np.diff(u).min(), b0 / 8, b0))
+            m = np.ceil((u[0] - g0[k]) / b[k])
+            g0[k] = u[0] - (m + 0.5) * b[k]
+        o2 = [i for i in range(3) if i != k]
+        area = float(np.prod(np.maximum(hi3[o2] - lo3[o2], 1e-3 * size)))
+        per_plane = max(n_edges / len(u), 1.0)
+        b[o2] = coarsen * float(
+            np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 16, b0)
+        )
+
+    def count(b):
+        return np.maximum(
+            np.ceil((hi3 + pad + rmax + 1e-6 * size - g0) / b), 1
+        ).astype(np.int64)
+
+    n = count(b)
+    while np.prod(n) > _MAX_BRICKS:
+        b = b * 1.25
+        n = count(b)
+    return {
+        'g0': g0,
+        'b': b,
+        'n': n,
+        'margin': margin,
+        'stack': None if stack is None else stack[0],
+    }
+
+
+def _stack(sh):
+    """(axis, plane offsets) if all the shapes are in planes normal to one
+    axis, else None."""
+    nrm = np.cross(sh['ux'], sh['uy'])
+    k = int(np.argmax(np.abs(nrm[0])))
+    if not np.allclose(np.abs(nrm[:, k]), 1.0, atol=1e-9):
+        return None
+    return k, sh['o'][:, k]
 
 
 def build_bricks(shapes, grid, rect=None):
@@ -390,11 +558,11 @@ def build_bricks(shapes, grid, rect=None):
     g0, b, n, margin = grid['g0'], grid['b'], grid['n'], grid['margin']
     rlo, rhi = (np.zeros(3, np.int64), n - 1) if rect is None else rect
     reach = hw + margin
-    half = 0.5 * np.sqrt(3) * b
+    half = 0.5 * float(np.linalg.norm(b))
     empty = {
         'segs': np.zeros((0, 4), np.float32),
         'ent': tuple(np.zeros(0, t) for t in (int, int, bool, int, int))
-        + (np.zeros((0, 2)),),
+        + (np.zeros((0, 3)),),
     }
     if not len(verts):
         return empty
@@ -414,7 +582,24 @@ def build_bricks(shapes, grid, rect=None):
     elo, ehi = np.maximum(elo, rlo), np.minimum(ehi, rhi)
     item, ijk = _expand3(elo, ehi)
     cen = g0 + (ijk + 0.5) * b
-    ok = _seg_dist3(cen, a3[item], b3[item]) <= r[item]
+    # (within reach of the brick: exactly along its thinnest axis, and
+    # across it, from its center less half its diagonal there)
+    k = int(np.argmin(b))
+    o2 = [i for i in range(3) if i != k]
+    ai, bi = a3[item], b3[item]
+    dk = np.maximum(
+        np.maximum(
+            np.minimum(ai[:, k], bi[:, k]) - (cen[:, k] + 0.5 * b[k]),
+            (cen[:, k] - 0.5 * b[k]) - np.maximum(ai[:, k], bi[:, k]),
+        ),
+        0.0,
+    )
+    dx = np.maximum(
+        _seg_dist3(cen[:, o2], ai[:, o2], bi[:, o2])
+        - 0.5 * float(np.linalg.norm(b[o2])),
+        0.0,
+    )
+    ok = dk**2 + dx**2 <= reach[sid[e]][item] ** 2
     item, ijk = item[ok], ijk[ok]
     brick_e = (ijk[:, 2] * n[1] + ijk[:, 1]) * n[0] + ijk[:, 0]
     pe = e[item]
@@ -428,7 +613,7 @@ def build_bricks(shapes, grid, rect=None):
     k2 = cl[item2]
     cen2 = g0 + (ijk2 + 0.5) * b
     dpl = np.abs(((cen2 - o[k2]) * nrm[k2]).sum(1))
-    ok = dpl <= 0.5 * b * np.abs(nrm[k2]).sum(1)
+    ok = dpl <= 0.5 * (np.abs(nrm[k2]) * b).sum(1)
     k2, ijk2 = k2[ok], ijk2[ok]
     brick_s = (ijk2[:, 2] * n[1] + ijk2[:, 1]) * n[0] + ijk2[:, 0]
 
@@ -485,10 +670,21 @@ def build_bricks(shapes, grid, rect=None):
     keep = inside | (cnt > 0)
     ent_brick, ent_local = ent_brick[keep], ent_local[keep]
     pos, cnt, ref, inside = pos[keep], cnt[keep], ref[keep], inside[keep]
-    segs = np.hstack([verts[pe], verts[nxt[pe]]]).astype(np.float32)
+    # (from the brick center: the reference point; from it: the segments,
+    # so that all stays small, for precision)
+    rel = rel[keep]
+    nk = nrm[ent_local]
+    ref3 = -(rel * nk).sum(1)[:, None] * nk
+    seg_ent = np.repeat(np.arange(len(cnt)), cnt)
+    first_seg = np.cumsum(cnt) - cnt
+    src = pe[pos[seg_ent] + np.arange(len(seg_ent)) - first_seg[seg_ent]]
+    r2 = ref[seg_ent]
+    segs = np.hstack([verts[src] - r2, verts[nxt[src]] - r2]).astype(
+        np.float32
+    )
     return {
         'segs': segs,
-        'ent': (ent_brick, ids[ent_local], inside, pos, cnt, ref),
+        'ent': (ent_brick, ids[ent_local], inside, first_seg, cnt, ref3),
     }
 
 
@@ -570,7 +766,6 @@ class ShapesBricksVisual(Visual):
         self.set_gl_state('translucent', depth_test=True)
         self._n = 0
         self._box = None
-        self._anchor = np.zeros(3)
         self._sh = None
         self._grid = None
         self.stats = {}
@@ -581,9 +776,32 @@ class ShapesBricksVisual(Visual):
         self._d = np.zeros((0, 4), np.float32)
         self._bricks = np.zeros((0, 4), np.float32)
         self._tex = self._tex_bricks = self._tex_coarse = None
+        self._slab = None
+        self._flat_view = False
+        p['u_slab'] = (0.0, 0.0, 1.0, 0.0)
+        p['u_slab_range'] = (0.0, 0.0)
+        p['u_fade'] = 0.0
+        p['u_stack'] = (0.0, 0.0, 0.0, 0.0)
+        p['u_hw_max'] = 0.0
         self.freeze()
 
     # --- data
+
+    def set_slab(self, axis=None, lo=0.0, hi=0.0, fade=0.0, flat_view=False):
+        """Only draw what is between lo and hi along axis (visual coordinates:
+        a vector, or None: all), fading by fade from the middle to the ends.
+
+        flat_view: a 2D view (looking along z): z is drawn with a depth of
+        its own, so that the whole grid is in the depth range.
+        """
+        if axis is not None:
+            axis = np.asarray(axis, np.float64)
+            axis = axis / np.linalg.norm(axis)
+            self._slab = (axis, float(lo), float(hi), float(fade))
+        else:
+            self._slab = None
+        self._flat_view = bool(flat_view)
+        self.update()
 
     def set_planes(self, planes):
         """Same input as ShapesTilesVisual.set_planes. Edits of a few shapes
@@ -601,16 +819,24 @@ class ShapesBricksVisual(Visual):
     def _full(self, sh):
         all_k = np.arange(len(sh['paths']))
         sh['aabb'], v3 = _aabb(sh, all_k)
-        grid = make_grid(v3, sh['hw'])
-        out = build_bricks(_subset(sh, np.arange(len(sh['paths']))), grid)
+        n_s = len(sh['paths'])
+        stack = _stack(sh) if _ANISO else None
+        # (within the budget: else coarser bricks, as large shapes are
+        # listed in every brick they cover)
+        for coarsen in 1.5 ** np.arange(12):
+            grid = make_grid(
+                v3, sh['hw'], stack=stack, n_edges=len(v3), coarsen=coarsen
+            )
+            out = build_bricks(_subset(sh, all_k), grid)
+            cap = n_s + max(64, n_s // 4)
+            need = 5 * cap + len(out['segs']) + 2 * len(out['ent'][0])
+            if need * 1.5 <= _MAX_TEXELS:
+                break
         n = grid['n']
         self._grid = grid
         self._sh = sh
-        self._anchor = grid['g0'] + 0.5 * n * grid['b']
-        n_s = len(sh['paths'])
-        self._cap = n_s + max(64, n_s // 4)
+        self._cap = cap
         self._top = 5 * self._cap
-        need = self._top + len(out['segs']) + 2 * len(out['ent'][0])
         self._rows = -(-int(need * 1.5) // _TEX_WIDTH) + 1
         self._d = np.zeros((self._rows * _TEX_WIDTH, 4), np.float32)
         self._bricks = np.zeros((n[2] * n[1] * n[0], 4), np.float32)
@@ -625,23 +851,23 @@ class ShapesBricksVisual(Visual):
         p['u_data'] = self._tex
         p['u_tex_shape'] = (_TEX_WIDTH, self._rows)
         self._tex_bricks = gloo.Texture2D(
-            self._bricks.reshape(n[2] * n[1], n[0], 4),
+            _rows(self._bricks),
             internalformat='rgba32f',
             interpolation='nearest',
         )
         p['u_bricks'] = self._tex_bricks
-        p['u_bricks_shape'] = (float(n[0]), float(n[2] * n[1]))
+        p['u_bricks_shape'] = _rows(self._bricks).shape[1::-1]
         self._tex_coarse = None
         self._upload_coarse()
         p['u_margin'] = float(grid['margin'])
-        p['u_g0'] = (grid['g0'] - self._anchor).astype(np.float32)
-        p['u_b'] = float(grid['b'])
+        p['u_b'] = grid['b'].astype(np.float32)
+        k = grid['stack']
+        p['u_stack'] = (
+            (0.0, 0.0, 0.0, 0.0) if k is None else (*np.eye(3)[k], 1.0)
+        )
+        p['u_hw_max'] = float(sh['hw'].max(initial=0.0))
         p['u_n'] = n.astype(np.float32)
-        lo = grid['g0']
-        hi = grid['g0'] + n * grid['b']
-        p['u_lo'] = (lo - self._anchor).astype(np.float32)
-        p['u_hi'] = (hi - self._anchor).astype(np.float32)
-        self._box = (lo, hi)
+        self._box = (grid['g0'], grid['g0'] + n * grid['b'])
         self._n = n_s
         self.last_edit = ('full', len(self._bricks))
         self._stats()
@@ -662,7 +888,7 @@ class ShapesBricksVisual(Visual):
             return
         sh = self._sh
         tab = self._d[: 5 * self._cap].reshape(self._cap, 5, 4)
-        tab[ks, 0, :3] = sh['o'][ks] - self._anchor
+        tab[ks, 0, :3] = 0
         tab[ks, 0, 3] = sh['hw'][ks]
         tab[ks, 1, :3] = sh['ux'][ks]
         tab[ks, 1, 3] = sh['closed'][ks]
@@ -700,20 +926,35 @@ class ShapesBricksVisual(Visual):
         ent[:, 0, 1] = pos + o_seg
         ent[:, 0, 2] = cnt
         ent[:, 0, 3] = 0
-        ent[:, 1, :2] = ref
-        ent[:, 1, 2:] = 0
+        ent[:, 1, :3] = ref
+        ent[:, 1, 3] = 0
         self._top = end
         # the bricks of rect: their new lists (or none)
         n = self._grid['n']
         lo, hi = rect
         _, ijk = _expand3(lo[None], hi[None])
         bi = (ijk[:, 2] * n[1] + ijk[:, 1]) * n[0] + ijk[:, 0]
-        self._bricks[bi, :2] = 0
+        self._bricks[bi] = (0, 0, -1e30, 1e30)
         if n_e:
             run = np.flatnonzero(np.diff(ent_brick, prepend=-1) != 0)
             counts = np.diff(np.append(run, n_e))
             self._bricks[ent_brick[run], 0] = o_ent + 2 * run
             self._bricks[ent_brick[run], 1] = counts
+            k = self._grid['stack']
+            if k is not None:
+                # the range of the planes of its shapes, along the stack
+                # axis, from its center
+                g0, b = self._grid['g0'], self._grid['b']
+                cell = (
+                    ent_brick // (n[0] * n[1]),
+                    (ent_brick // n[0]) % n[1],
+                    ent_brick % n[0],
+                )[::-1][k]
+                off = self._sh['o'][ent_shape, k] - (
+                    g0[k] + (cell + 0.5) * b[k]
+                )
+                self._bricks[ent_brick[run], 2] = np.minimum.reduceat(off, run)
+                self._bricks[ent_brick[run], 3] = np.maximum.reduceat(off, run)
         if upload and end > o_seg:
             self._upload(o_seg, end)
         return True
@@ -726,8 +967,9 @@ class ShapesBricksVisual(Visual):
             n[2], n[1], n[0]
         )
         occ = occ.reshape(nc[2], 4, nc[1], 4, nc[0], 4).sum((1, 3, 5))
-        coarse = np.zeros((nc[2] * nc[1], nc[0], 4), np.float32)
-        coarse[..., 0] = occ.reshape(nc[2] * nc[1], nc[0])
+        coarse = np.zeros((int(np.prod(nc)), 4), np.float32)
+        coarse[:, 0] = occ.reshape(-1)
+        coarse = _rows(coarse)
         p = self.shared_program
         if self._tex_coarse is None:
             self._tex_coarse = gloo.Texture2D(
@@ -736,7 +978,7 @@ class ShapesBricksVisual(Visual):
             p['u_coarse'] = self._tex_coarse
         else:
             self._tex_coarse.set_data(coarse)
-        p['u_coarse_shape'] = (float(nc[0]), float(nc[2] * nc[1]))
+        p['u_coarse_shape'] = coarse.shape[1::-1]
         p['u_nc'] = nc.astype(np.float32)
 
     def _try_incremental(self, sh):
@@ -748,7 +990,7 @@ class ShapesBricksVisual(Visual):
             return False
         m = n_old
         grid = self._grid
-        tol = 1e-9 * float(np.max(grid['n']) * grid['b'])
+        tol = 1e-9 * float(np.max(grid['n'] * grid['b']))
         changed = np.flatnonzero(
             np.array(
                 [
@@ -772,12 +1014,19 @@ class ShapesBricksVisual(Visual):
         if changed:
             aabb[changed] = _aabb(sh, changed)[0]
         sh['aabb'] = aabb
-        # (the grid stays: strokes within the margin, shapes in the grid)
+        # (the grid stays: strokes within the margin, shapes in the grid,
+        # a stack stays one)
         if float(sh['hw'].max(initial=0.0)) * 2.0 > grid['margin'] + 1e-12:
             return False
+        k = grid['stack']
+        if changed and k is not None:
+            nrm = np.cross(sh['ux'][changed], sh['uy'][changed])
+            if not np.allclose(np.abs(nrm[:, k]), 1.0, atol=1e-9):
+                return False
+        self.shared_program['u_hw_max'] = float(sh['hw'].max(initial=0.0))
         g0, b, nb = grid['g0'], grid['b'], grid['n']
         reach = sh['hw'] + grid['margin']
-        half = 0.5 * np.sqrt(3) * b
+        half = 0.5 * float(np.linalg.norm(b))
         if changed:
             box = sh['aabb'][changed]
             r = reach[changed][:, None]
@@ -822,9 +1071,7 @@ class ShapesBricksVisual(Visual):
         if not self._append(out, (lo, hi)):
             return False  # (no room: rebuilt)
         n_b = int(np.prod(hi - lo + 1))
-        self._tex_bricks.set_data(
-            self._bricks.reshape(nb[2] * nb[1], nb[0], 4)
-        )
+        self._tex_bricks.set_data(_rows(self._bricks))
         self._upload_coarse()
         self.last_edit = ('incremental', n_b)
         self._stats()
@@ -847,12 +1094,44 @@ class ShapesBricksVisual(Visual):
             self.transforms.get_transform('visual', 'framebuffer')
         )
         fb_to_render = _matrix(self.transforms.framebuffer_transform)
+        lo, hi = self._box
+        flat_depth = 2.0  # (none)
+        if self._flat_view:
+            # (x, y) as in the view; z (looked along) in the depth range
+            mid = 0.5 * (lo + hi)
+            flat_depth = float(
+                _project(vis_to_fb, [[mid[0], mid[1], 0.0]])[0, 2]
+            )
+            zc = 0.5 * (lo[2] + hi[2])
+            kz = 1.0 / max(hi[2] - lo[2], 1e-30)
+            vis_to_fb = vis_to_fb.copy()
+            vis_to_fb[:, 2] = 0
+            vis_to_fb[2, :] = 0
+            vis_to_fb[2, 2] = kz
+            vis_to_fb[2, 3] = -kz * zc
         vis_to_render = fb_to_render @ vis_to_fb
         p = self.shared_program
+        # the anchor: near the view (the center of the framebuffer, at the
+        # depth of the grid), in the grid; as a brick and a fraction of it
+        grid = self._grid
+        fb_c = np.linalg.inv(fb_to_render) @ np.array([0.0, 0.0, 0.0, 1.0])
+        z_c = _project(vis_to_fb, 0.5 * (lo + hi)[None])[0, 2]
+        q = np.linalg.inv(vis_to_fb) @ np.array(
+            [*(fb_c[:2] / fb_c[3]), z_c, 1]
+        )
+        anchor = np.clip(q[:3] / q[3], lo, hi)
+        if not np.all(np.isfinite(anchor)):
+            anchor = 0.5 * (lo + hi)
+        f = (anchor - grid['g0']) / grid['b']
+        ca = np.clip(np.floor(f), 0, grid['n'] - 1)
+        p['u_ca'] = ca.astype(np.float32)
+        p['u_fa'] = (f - ca).astype(np.float32)
+        p['u_lo'] = (lo - anchor).astype(np.float32)
+        p['u_hi'] = (hi - anchor).astype(np.float32)
         # relative to the anchor (in float64, then float32)
         to_anchor = np.eye(4)
-        to_anchor[:3, 3] = self._anchor
-        a_fb = _project(vis_to_fb, self._anchor[None])[0]
+        to_anchor[:3, 3] = anchor
+        a_fb = _project(vis_to_fb, anchor[None])[0]
         from_fb_anchor = np.eye(4)
         from_fb_anchor[:3, 3] = -a_fb
         rel_to_fb = from_fb_anchor @ vis_to_fb @ to_anchor
@@ -860,10 +1139,18 @@ class ShapesBricksVisual(Visual):
         p['u_vis_to_fb'] = rel_to_fb.T.astype(np.float32)
         p['u_fb_to_vis'] = np.linalg.inv(rel_to_fb).T.astype(np.float32)
         p['u_fb_anchor'] = a_fb.astype(np.float32)
+        p['u_flat_depth'] = flat_depth
         dz = 0.5 * (1.0 - a_fb[2]) if a_fb[2] < 0.5 else -0.5 * (1.0 + a_fb[2])
         p['u_dz'] = float(dz) or 0.5
+        if self._slab is None:
+            p['u_slab'] = (0.0, 0.0, 1.0, 0.0)
+        else:
+            axis, s_lo, s_hi, fade = self._slab
+            s_a = float(axis @ anchor)
+            p['u_slab'] = (*axis.astype(np.float32), 1.0)
+            p['u_slab_range'] = (s_lo - s_a, s_hi - s_a)
+            p['u_fade'] = fade
         # back faces (one per pixel, the eye inside too)
-        lo, hi = self._box
         c = 0.5 * (lo + hi)
         eps = 1e-3 * float(np.max(hi - lo))
         pts = c + np.vstack([np.zeros(3), np.eye(3) * eps])

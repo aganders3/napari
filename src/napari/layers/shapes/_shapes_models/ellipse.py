@@ -90,6 +90,11 @@ class Ellipse(Shape):
     def _vertices_for_mask(self, plane) -> np.ndarray:
         return triangulate_ellipse(self.data[:, plane])[0]
 
+    def _outline_points(self, data):
+        # (the first vertex is the center, the last one repeats the first
+        # vertex of the outline)
+        return triangulate_ellipse(data)[0][1:-1]
+
     def _update_displayed_data(self) -> None:
         """Update the data that is to be displayed."""
         # Build boundary vertices with num_segments

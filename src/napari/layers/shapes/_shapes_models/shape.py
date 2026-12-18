@@ -107,6 +107,21 @@ def _inside_polygon(point, a, b) -> bool:
     return bool(np.count_nonzero(x > point[0]) % 2)
 
 
+def path_plane(path) -> tuple[npt.NDArray, npt.NDArray] | None:
+    """(point, unit normal) of the plane of a 3D path, or None if it is not
+    planar (or degenerate)."""
+    path = np.asarray(path, dtype=float)
+    if len(path) < 3:
+        return None
+    center = path.mean(axis=0)
+    _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
+    if sv[1] <= 1e-9 * max(sv[0], 1e-30):
+        return None  # collinear
+    if sv[2] > 1e-5 * sv[0]:
+        return None
+    return center, vt[2]
+
+
 class Shape(ABC):
     """Base class for a single shape
 
@@ -720,6 +735,22 @@ class Shape(ABC):
     ) -> tuple[CoordinateArray, CoordinateArray, TriangleArray]:
         return bermuda.triangulate_path_edge(data, closed=closed)  # pyrefly: ignore[missing-attribute]
 
+    def _outline_points(self, data: CoordinateArray) -> CoordinateArray:
+        """The outline of the shape from its vertices in some dims (data:
+        (N, D))."""
+        return data
+
+    def _outline_in(self, dims) -> CoordinateArray:
+        """The outline of the shape in dims (any number of them, in order;
+        cached until the shape changes)."""
+        outlines = self.__dict__.setdefault('_outlines', {})
+        key = tuple(int(d) for d in dims)
+        if key not in outlines:
+            outlines[key] = np.asarray(
+                self._outline_points(self.data[:, list(key)]), dtype=float
+            )
+        return outlines[key]
+
     def _set_outline(self, data: CoordinateArray, closed: bool = True) -> None:
         """Set the outline of the shape (the face is its inside, if filled)."""
         self._edge_path = np.asarray(data)
@@ -741,16 +772,7 @@ class Shape(ABC):
     def _plane(self) -> tuple[npt.NDArray, npt.NDArray] | None:
         """(point, unit normal) of the plane of a displayed 3D outline, or
         None if it is not planar (or degenerate)."""
-        path = np.asarray(self._edge_path, dtype=float)
-        if len(path) < 3:
-            return None
-        center = path.mean(axis=0)
-        _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
-        if sv[1] <= 1e-9 * max(sv[0], 1e-30):
-            return None  # collinear
-        if sv[2] > 1e-5 * sv[0]:
-            return None
-        return center, vt[2]
+        return path_plane(self._edge_path)
 
     def _intersect_ray(
         self, position: npt.NDArray, direction: npt.NDArray
@@ -1028,6 +1050,7 @@ class Shape(ABC):
         return self.data[:, plane]
 
     def _clean_cache(self) -> None:
+        self.__dict__.pop('_outlines', None)
         if 'dims_displayed' in self.__dict__:
             del self.__dict__['dims_displayed']
         if 'data_displayed' in self.__dict__:

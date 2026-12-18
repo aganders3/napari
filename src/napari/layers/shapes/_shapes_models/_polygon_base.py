@@ -88,23 +88,15 @@ class PolygonBase(Shape):
         )
         self._update_displayed_data()
 
-    def _update_displayed_data(self) -> None:
-        """Update the data that is to be displayed."""
-        self._clean_cache()
-        # Raw vertices
-        data = self.data_displayed
-
-        # # splprep fails if two adjacent values are identical, which happens
-        # # when a point was just created and the new potential point is set to exactly the same
-        # # to prevent issues, we remove the extra points.
-        # duplicates = np.isclose(data, np.roll(data, 1, axis=0))
-        # # cannot index with bools directly (flattens by design)
-        # data_spline = data[~np.all(duplicates, axis=1)]
-
+    def _outline_points(self, data):
+        """The vertices, or the spline through them (interpolation_order >
+        1)."""
         if self.interpolation_order > 1:
             # only import if needed
             from scipy.interpolate import splev, splprep
 
+            # (splprep fails if two adjacent points are identical, e.g. while
+            # a point is being added)
             data_spline = remove_path_duplicates(data, closed=True)
 
             if len(data_spline) > self.interpolation_order:
@@ -122,6 +114,12 @@ class PolygonBase(Shape):
 
                 # get interpolated data (discard last element which is a copy)
                 data = np.stack(splev(u, tck), axis=1)[:-1].astype(np.float32)
+        return data
+
+    def _update_displayed_data(self) -> None:
+        """Update the data that is to be displayed."""
+        self._clean_cache()
+        data = self._outline_points(self.data_displayed)
 
         # For path connect every all data
         self._set_outline(data, closed=self._closed)

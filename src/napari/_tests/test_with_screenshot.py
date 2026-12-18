@@ -753,7 +753,7 @@ def test_active_layer_highlight_visibility(qt_viewer):
 
 @skip_on_win_ci
 @skip_local_popups
-@pytest.mark.parametrize('renderer', ['mesh', 'tiles'])
+@pytest.mark.parametrize('renderer', ['mesh', 'tiles', 'bricks'])
 def test_shapes_fill_edge_and_order(make_napari_viewer, renderer):
     """Faces, edges and overlapping shapes are drawn in z order, with
     either renderer (switched to after the layer is drawn)."""

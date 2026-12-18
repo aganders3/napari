@@ -17,6 +17,10 @@ class ShapesRenderer(StrEnum):
     """Experimental: rasterize the shapes from their outlines on the GPU,
     with no triangulation (exact when zoomed in, faces of tilted polygons
     in 3D, overlaps drawn without z-fighting)."""
+    bricks = 'bricks'
+    """Experimental: as tiles, but in 3D all the shapes go in one grid of
+    bricks, and each pixel composites the shapes along its view ray in depth
+    order: exact for shapes in any planes, crossing or not."""
 
     def __str__(self) -> str:
         return str(self.value)

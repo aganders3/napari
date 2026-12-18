@@ -97,6 +97,9 @@ class ExperimentalSettings(EventedSettings):
         "'mesh' triangulates the shapes and draws the triangles.\n"
         "'tiles' (experimental) rasterizes the shapes from their outlines "
         'on the GPU, without triangulation.\n'
+        "'bricks' (experimental) is 'tiles', and in 3D ray-traces all the "
+        'shapes through one grid of bricks: exact for crossing shapes, '
+        'slower.\n'
         'Existing layers switch renderer immediately.',
         validation_alias=AliasChoices(
             'shapes_renderer', 'napari_shapes_renderer'

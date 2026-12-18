@@ -45,7 +45,7 @@ class VispyShapesLayer(VispyBaseLayer):
         self._on_data_change()
 
     def _on_data_change(self) -> None:
-        if get_renderer() == ShapesRenderer.tiles:
+        if get_renderer() != ShapesRenderer.mesh:
             self._clear_mesh_data()
             self._set_tile_data()
         else:
@@ -120,12 +120,14 @@ class VispyShapesLayer(VispyBaseLayer):
             lines = []
         else:
             stacks, lines = _group_by_plane(data_view, indices)
-        self.node.shape_tiles.set_planes(
-            [
-                (key, *self._plane_data(key, ks, offsets))
-                for key, (ks, offsets) in stacks.items()
-            ]
-        )
+        planes = [
+            (key, *self._plane_data(key, ks, offsets))
+            for key, (ks, offsets) in stacks.items()
+        ]
+        # (bricks: the shapes in 3D, in any planes, in one grid)
+        bricks = not flat and get_renderer() == ShapesRenderer.bricks
+        self.node.shape_tiles.set_planes([] if bricks else planes)
+        self.node.shape_bricks.set_planes(planes if bricks else [])
         self._set_edge_data(lines)
 
     def _plane_data(self, key, indices, offsets=None):
@@ -200,6 +202,7 @@ class VispyShapesLayer(VispyBaseLayer):
 
     def _clear_tile_data(self) -> None:
         self.node.shape_tiles.set_planes([])
+        self.node.shape_bricks.set_planes([])
         self._set_edge_data([])
 
     def _on_highlight_change(self) -> None:

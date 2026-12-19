@@ -432,6 +432,7 @@ def test_bricks_are_built_once_when_sized_down(monkeypatch):
         calls.append((len(shapes['paths']), len(out['segs'])))
         return out
 
+    monkeypatch.setattr(sb, '_PER_THREAD', 10**9)  # one build, not slabs
     monkeypatch.setattr(sb, 'build_bricks', counted)
     v = sb.ShapesBricksVisual()
     v.set_planes(planes)
@@ -442,3 +443,42 @@ def test_bricks_are_built_once_when_sized_down(monkeypatch):
     v.set_planes(planes)
     assert [c for c in calls if c[0] == n] == [calls[-1]]
     assert calls[-1][1] < unlimited
+
+
+def _lists(v):
+    """Each brick's entries: (shape, ref, its segments), wherever stored."""
+    d, out = v._d, []
+    for off, cnt, _, _ in v._bricks:
+        ents = d[int(off) : int(off) + 2 * int(cnt)].reshape(-1, 2, 4)
+        out.append(
+            [
+                (
+                    e[0, 0],
+                    *e[1, :3],
+                    *d[int(e[0, 1]) : int(e[0, 1] + e[0, 2])].ravel(),
+                )
+                for e in ents
+            ]
+        )
+    return out
+
+
+def test_bricks_built_in_threads_match_one_build(monkeypatch):
+    rng = np.random.default_rng(6)
+    n = 300
+    paths = list(rng.uniform(0, 100, (n, 6, 2)))
+    shapes = {
+        'paths': paths,
+        'closed': np.ones(n, bool),
+        'fill_color': np.ones((n, 4)),
+        'edge_color': np.ones((n, 4)),
+        'edge_width': np.ones(n),
+    }
+    built = []
+    for per_thread in (10**9, 1):
+        monkeypatch.setattr(sb, '_PER_THREAD', per_thread)
+        monkeypatch.setattr(sb, '_THREADS', 4)
+        v = sb.ShapesBricksVisual()
+        v.set_planes([(0, np.eye(4), shapes)])
+        built.append(_lists(v))
+    assert built[0] == built[1]

@@ -15,6 +15,9 @@ in the right order; the walk stops once the pixel is opaque.
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from vispy import gloo
 from vispy.visuals import Visual
@@ -26,7 +29,9 @@ _MAX_K = 16  # contributions sorted per brick
 _PAD = 0.05  # room around the shapes for edits (of their size)
 _EDGES = 8  # (stacks) edges per brick, in each plane
 _MAX_BRICKS = 1 << 21
-_SAMPLE = 256  # shapes built to size the bricks (of many)
+_SAMPLE = 128  # shapes built to size the bricks (of many)
+_THREADS = min(8, os.cpu_count() or 1)  # building the bricks
+_PER_THREAD = 5000  # points, at least, per thread of building
 # texels of data (indices are float32: exact below 2**24)
 _MAX_TEXELS = 1 << 23
 
@@ -1033,6 +1038,43 @@ def _subset(sh, ks):
     return out
 
 
+def _near(sh, grid, lo, hi):
+    """The shapes (by their aabb) within reach of the bricks lo..hi."""
+    g0, b = grid['g0'], grid['b']
+    wlo, whi = g0 + lo * b, g0 + (hi + 1) * b
+    rs = (sh['hw'] + grid['margin'] + 0.5 * float(np.linalg.norm(b)))[:, None]
+    return np.flatnonzero(
+        np.all(sh['aabb'][:, :3] - rs <= whi, axis=1)
+        & np.all(sh['aabb'][:, 3:] + rs >= wlo, axis=1)
+    )
+
+
+def _build_all(sh, grid, ks):
+    """build_bricks of shapes ks in all the grid: [(lists, rect)], in slabs
+    of the grid (along its longest axis) built in threads (numpy releases
+    the GIL in most of the work), if there are many points."""
+    n = grid['n']
+    ax = int(np.argmax(n))
+    n_v = sum(len(sh['paths'][k]) for k in ks)
+    k = min(_THREADS, int(n[ax]), max(n_v // _PER_THREAD, 1))
+    if k == 1:
+        rect = (np.zeros(3, np.int64), n - 1)
+        return [(build_bricks(_subset(sh, ks), grid), rect)]
+    cuts = np.linspace(0, n[ax], k + 1).astype(np.int64)
+    rects = []
+    for i in range(k):
+        lo, hi = np.zeros(3, np.int64), n - 1
+        lo[ax], hi[ax] = cuts[i], cuts[i + 1] - 1
+        rects.append((lo, hi))
+
+    def build(rect):
+        near = np.intersect1d(ks, _near(sh, grid, *rect))
+        return build_bricks(_subset(sh, near), grid, rect), rect
+
+    with ThreadPoolExecutor(k) as pool:
+        return list(pool.map(build, rects))
+
+
 class ShapesBricksVisual(Visual):
     """Shapes in any planes, ray-traced through 3D bricks (prototype)."""
 
@@ -1206,8 +1248,8 @@ class ShapesBricksVisual(Visual):
         stack = _stack(sh)
         cap = n_s + max(64, n_s // 4)
 
-        def texels(out, scale=1.0):
-            lists = len(out['segs']) + 2 * len(out['ent'][0])
+        def texels(outs, scale=1.0):
+            lists = sum(len(o['segs']) + 2 * len(o['ent'][0]) for o in outs)
             return 5 * cap + scale * lists
 
         # (within the budget: else coarser bricks, as large shapes are
@@ -1220,11 +1262,11 @@ class ShapesBricksVisual(Visual):
                 v3, sh['hw'], stack=stack, n_edges=len(v3), coarsen=coarsen
             )
             if len(sample) < n_s and coarsen < levels[-1]:
-                part = build_bricks(_subset(sh, sample), grid)
+                part = [o for o, _ in _build_all(sh, grid, sample)]
                 if texels(part, n_s / len(sample)) * 1.5 > _MAX_TEXELS:
                     continue
-            out = build_bricks(_subset(sh, all_k), grid)
-            need = texels(out)
+            chunks = _build_all(sh, grid, all_k)
+            need = texels([o for o, _ in chunks])
             if need * 1.5 <= _MAX_TEXELS:
                 break
         n = grid['n']
@@ -1236,7 +1278,8 @@ class ShapesBricksVisual(Visual):
         self._d = np.zeros((rows * _TEX_WIDTH, 4), np.float32)
         self._bricks = np.zeros((n[2] * n[1] * n[0], 4), np.float32)
         self._write_shapes(np.arange(n_s), upload=False)
-        self._append(out, (np.zeros(3, np.int64), n - 1), upload=False)
+        for out, rect in chunks:
+            self._append(out, rect, upload=False)
         p = self.shared_program
         self._tex = gloo.Texture2D(
             self._d.reshape(rows, _TEX_WIDTH, 4),
@@ -1471,14 +1514,9 @@ class ShapesBricksVisual(Visual):
         lo, hi = np.maximum(lo, 0), np.minimum(hi, nb - 1)
         if np.prod(hi - lo + 1) > 0.5 * np.prod(nb):
             return False  # (most of the grid: as fast rebuilt, and compact)
-        # the shapes within reach of those bricks
-        wlo, whi = g0 + lo * b, g0 + (hi + 1) * b
-        rs = (reach + half)[:, None]
-        near = np.flatnonzero(
-            np.all(sh['aabb'][:, :3] - rs <= whi, axis=1)
-            & np.all(sh['aabb'][:, 3:] + rs >= wlo, axis=1)
+        out = build_bricks(
+            _subset(sh, _near(sh, grid, lo, hi)), grid, (lo, hi)
         )
-        out = build_bricks(_subset(sh, near), grid, (lo, hi))
         self._write_shapes(sorted(set(changed) | set(recolor.tolist())))
         if not self._append(out, (lo, hi)):
             return False  # (no room: rebuilt)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import gc
 import os
+import sys
+import types
 import typing
 from itertools import product, takewhile
 from math import isclose
@@ -18,7 +20,7 @@ from qtpy.QtWidgets import QApplication, QMessageBox
 from scipy import ndimage as ndi
 from vispy.app import MouseEvent
 
-from napari._qt.qt_viewer import QtViewer
+from napari._qt.qt_viewer import QtViewer, _canvas_class_from_settings
 from napari._tests.utils import (
     add_layer_by_type,
     check_viewer_functioning,
@@ -27,6 +29,7 @@ from napari._tests.utils import (
     skip_on_win_ci,
 )
 from napari._vispy._tests.utils import vispy_image_scene_size
+from napari._vispy.canvas import VispyCanvas
 from napari.components.viewer_model import ViewerModel
 from napari.layers import Labels, Layer, Points
 from napari.settings import get_settings
@@ -81,6 +84,37 @@ def test_add_layer(
 
     add_layer_by_type(viewer_model, layer_class, data)
     check_viewer_functioning(viewer_model, qt_viewer, data, ndim)
+
+
+def test_canvas_class_from_settings_default() -> None:
+    assert _canvas_class_from_settings() is VispyCanvas
+
+
+def test_canvas_class_from_settings_pygfx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePygfxCanvas(VispyCanvas):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        'napari_pygfx',
+        types.SimpleNamespace(PygfxCanvas=FakePygfxCanvas),
+    )
+    with pytest.warns(UserWarning, match='Restart required'):
+        get_settings().experimental.rendering_backend = 'pygfx'
+    assert _canvas_class_from_settings() is FakePygfxCanvas
+
+
+def test_canvas_class_from_settings_pygfx_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # None in sys.modules makes the import raise ImportError
+    monkeypatch.setitem(sys.modules, 'napari_pygfx', None)
+    with pytest.warns(UserWarning, match='Restart required'):
+        get_settings().experimental.rendering_backend = 'pygfx'
+    with pytest.warns(UserWarning, match='napari-pygfx'):
+        assert _canvas_class_from_settings() is VispyCanvas
 
 
 def test_new_labels(qt_viewer: QtViewer, viewer_model: ViewerModel) -> None:

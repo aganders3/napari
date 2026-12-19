@@ -11,6 +11,7 @@ import numpy.typing as npt
 from napari.layers.shapes._mesh import Mesh
 from napari.layers.shapes._shapes_constants import ShapeType, shape_classes
 from napari.layers.shapes._shapes_models import Line, Path, Shape
+from napari.layers.shapes._shapes_models.shape import _segments
 from napari.layers.shapes.shape_types import (
     CoordinateArray,
     CoordinateDtype,
@@ -1844,12 +1845,11 @@ class ShapeList:
             return False
         if np.any(np.all((path >= lo) & (path <= hi), axis=1)):
             return True
-        closed = shape._edge_closed and len(path) > 2
-        b = np.roll(path, -1, axis=0) if closed else path[1:]
-        a = path if closed else path[:-1]
+        a, b = _segments(path, shape._edge_closed)
         if len(a) and _segments_cross_box(a, b, lo, hi):
             return True
         # the box is inside the face
+        closed = shape._edge_closed and len(path) > 2
         return bool(shape._filled and closed and shape._hit((lo + hi) / 2))
 
     @cached_property
@@ -1959,10 +1959,14 @@ class ShapeList:
         step = np.where(direction == 0, 1e-300, direction)
         with np.errstate(over='ignore'):
             t0, t1 = (lo - position) / step, (hi - position) / step
-        near = np.minimum(t0, t1).max(axis=1) <= np.maximum(t0, t1).min(axis=1)
+        enter = np.minimum(t0, t1).max(axis=1)
+        near = np.flatnonzero(enter <= np.maximum(t0, t1).min(axis=1))
         visible = self._visible_shapes
         best_t, best_index = np.inf, None
-        for i in np.flatnonzero(near):
+        # (nearest box first: none further can be hit before the best hit)
+        for i in near[np.argsort(enter[near], kind='stable')]:
+            if enter[i] > best_t:
+                break
             index, shape = visible[i]
             t = shape._intersect_ray(position, direction)
             if t is not None and t < best_t:

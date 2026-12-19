@@ -803,25 +803,6 @@ class Shape(ABC):
             best = t_edge if best is None else min(best, t_edge)
         return best
 
-    def _all_triangles(
-        self,
-    ) -> np.ndarray[tuple[int, Literal[3], int], np.dtype[np.floating]]:
-        """Return all triangles for the shape
-
-        Returns
-        -------
-        np.ndarray
-            Nx3xD array of vertex coordinates that form the triangles for the shape
-        """
-        return np.vstack(
-            [
-                self._face_vertices[self._face_triangles],
-                (self._edge_vertices + self.edge_width * self._edge_offsets)[
-                    self._edge_triangles
-                ],
-            ]
-        )
-
     def transform(self, transform: npt.NDArray) -> None:
         """Performs a linear transform on the shape
 

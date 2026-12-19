@@ -29,6 +29,7 @@ class VispyShapesLayer(VispyBaseLayer):
 
     def __init__(self, layer: Shapes, font_info: FontInfo) -> None:
         node = ShapesVisual(font_info=font_info)
+        self._renderer = None  # (the one drawing the shapes)
         super().__init__(layer, node, font_info=font_info)
 
         self._on_highlight_change_debounc = qdebounced(
@@ -49,12 +50,18 @@ class VispyShapesLayer(VispyBaseLayer):
         self._on_data_change()
 
     def _on_data_change(self) -> None:
-        if get_renderer() != ShapesRenderer.mesh:
-            self._clear_mesh_data()
-            self._set_brick_data()
-        else:
-            self._clear_brick_data()
+        renderer = get_renderer()
+        if renderer != self._renderer:
+            # (the other renderer's visuals: cleared once, when switching)
+            if renderer == ShapesRenderer.mesh:
+                self._clear_brick_data()
+            else:
+                self._clear_mesh_data()
+            self._renderer = renderer
+        if renderer == ShapesRenderer.mesh:
             self._set_mesh_data()
+        else:
+            self._set_brick_data()
         # Call to update order of translation values with new dims:
         self._on_matrix_change()
         self._update_text(update_node=False)
@@ -179,18 +186,15 @@ class VispyShapesLayer(VispyBaseLayer):
             if ck not in cache:
                 cache[ck] = _plane_key(paths[i])
             keys[i] = cache[ck]
-        stacks, lines = _group_by_plane(data_view, indices, paths, keys)
+        stacks, lines = _group_by_plane(data_view, indices, keys)
         planes = [
             (key, *self._plane_data(key, ks, offsets, paths))
             for key, (ks, offsets) in stacks.items()
         ]
         d = dims3[0]
+        fade = 0.0 if thin[d] else _SLAB_FADE
         bricks.set_slab(
-            (0.0, 0.0, 1.0),
-            low[d],
-            high[d],
-            fade=0.0 if thin[d] else _SLAB_FADE,
-            flat_view=True,
+            (0.0, 0.0, 1.0), low[d], high[d], fade=fade, flat_view=True
         )
         bricks.set_planes(planes)
         # (shapes not in a plane: their edges, cut to the slab)
@@ -204,7 +208,6 @@ class VispyShapesLayer(VispyBaseLayer):
         )
         mid = 0.5 * (low[d] + high[d])
         half = 0.5 * (high[d] - low[d])
-        fade = 0.0 if thin[d] else _SLAB_FADE
         alpha = 1.0 - fade * np.abs(xyz[:, 2] - mid) / half
         lines = np.asarray(lines, dtype=int)
         self._set_edge_data(lines, (lines[owner], xyz[:, :2], alpha, connect))
@@ -276,8 +279,9 @@ class VispyShapesLayer(VispyBaseLayer):
         color = data_view.edge_color[owner]
         if cut is not None:
             color[:, 3] *= alpha
-        widths = np.array([s.edge_width for s in shapes], dtype=np.float32)
-        self._edge_widths = widths[owner]
+        self._edge_widths = np.asarray(data_view.edge_widths, np.float32)[
+            owner
+        ]
         self.node.shape_edges.set_data(
             pos=pos, color=color, connect=connect, width=self._edge_widths
         )
@@ -430,12 +434,10 @@ class VispyShapesLayer(VispyBaseLayer):
 def _plane_matrix(key) -> np.ndarray:
     """4x4 matrix: plane (x, y, z = 0) -> visual, of a plane key.
 
-    key: None (z = 0), or (axis, offset) for the plane x[axis] = offset, or
-    (normal, offset) (rounded unit normal, as a tuple, and offset along it).
+    key: (axis, offset) for the plane x[axis] = offset, or (normal, offset)
+    (rounded unit normal, as a tuple, and offset along it).
     """
     m = np.eye(4)
-    if key is None:
-        return m
     a, offset = key
     if isinstance(a, int):
         # (the other two axes, in order, then the normal)
@@ -526,15 +528,27 @@ def _clip_to_slab(paths, closed, widths, lo, hi):
     return owner, out, connect
 
 
-def _plane_key(path):
+def _reversed_plane(shape):
+    """fit for _plane_key: the (cached) plane of a shape's displayed outline,
+    in reversed axes."""
+
+    def fit(_path):
+        plane = shape._plane()
+        return None if plane is None else (plane[0][::-1], plane[1][::-1])
+
+    return fit
+
+
+def _plane_key(path, fit=path_plane):
     """The plane of an outline (x, y, z), as (orientation, offset) (see
-    _group_by_plane), or None if it is not in one."""
+    _group_by_plane), or None if it is not in one. fit: path -> (point,
+    normal) or None (for planes not along an axis)."""
     path = np.asarray(path, dtype=float)
     flat = np.flatnonzero(np.ptp(path, axis=0) == 0)
     if len(flat) == 1 or (len(flat) > 1 and len(path) > 1):
         a = int(flat[-1] if len(flat) == 1 else flat[0])
         return (a, float(path[0, a]))
-    plane = path_plane(path)
+    plane = fit(path)
     if plane is None:
         return None
     point, normal = plane
@@ -545,11 +559,10 @@ def _plane_key(path):
     return (normal, round(float(np.dot(point, normal)), 6))
 
 
-def _group_by_plane(data_view, indices, paths3=None, keys=None):
+def _group_by_plane(data_view, indices, keys=None):
     """Group the (3D displayed) shapes by the orientation of their plane:
-    stacks of parallel planes (drawn together). paths3: their outlines (x, y,
-    z), by index (default: the displayed ones); keys: their planes (as from
-    _plane_key), by index (default: computed).
+    stacks of parallel planes (drawn together). keys: their planes (as from
+    _plane_key), by index (default: of the displayed outlines).
 
     Returns {orientation: (shape indices (in z order), offset of the plane of
     each)} (an axis or a normal and offsets as in _plane_matrix) and the
@@ -560,19 +573,10 @@ def _group_by_plane(data_view, indices, paths3=None, keys=None):
     for i in indices:
         if keys is not None:
             key = keys[i]
-        elif paths3 is not None:
-            key = _plane_key(paths3[i])
         else:
-            # (cached with the outline)
+            # (x, y, z: the plane of the shape, cached, reversed)
             shape = data_view.shapes[i]
-            cached = shape.__dict__.get('_edge_plane_key')
-            if cached is None or cached[0] is not shape._edge_path:
-                cached = (
-                    shape._edge_path,
-                    _plane_key(shape._edge_path[:, ::-1]),
-                )
-                shape.__dict__['_edge_plane_key'] = cached
-            key = cached[1]
+            key = _plane_key(shape._edge_path[:, ::-1], _reversed_plane(shape))
         if key is None:
             lines.append(i)
             continue

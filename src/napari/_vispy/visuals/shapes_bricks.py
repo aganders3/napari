@@ -24,7 +24,6 @@ _TEX_WIDTH = 4096
 _BRICKS = 32  # along the longest side
 _MAX_K = 16  # contributions sorted per brick
 _PAD = 0.05  # room around the shapes for edits (of their size)
-_ANISO = True  # stacks of planes: bricks one plane thick, and by density
 _EDGES = 8  # (stacks) edges per brick, in each plane
 _MAX_BRICKS = 1 << 21
 # texels of data (indices are float32: exact below 2**24)
@@ -61,7 +60,7 @@ def flatten(paths):
     lengths = np.array([len(p) for p in paths], dtype=np.int64)
     if not len(paths):
         return np.zeros((0, 2)), lengths
-    return np.concatenate(paths).astype(np.float64), lengths
+    return np.concatenate(paths).astype(np.float64, copy=False), lengths
 
 
 def edge_kinds(verts, lengths, closed):
@@ -193,7 +192,7 @@ uniform float u_flat_depth;
 
 const int MAX_K = %(max_k)d;
 
-// u_data: shapes (5 texels: -, half width; x axis, closed; y axis, reach;
+// u_data: shapes (5 texels: -, half width; x axis, closed; y axis, -;
 // fill; edge), segments (ax, ay, bx, by, in the shape's plane, from the
 // entry's reference point), entries (2 texels: +-(shape + 1) (negative: the
 // reference point is inside), first segment, segments; the reference point
@@ -551,10 +550,6 @@ def _rows(a):
     out = np.zeros((h * w, 4), np.float32)
     out[: len(a)] = a
     return out.reshape(h, w, 4)
-
-
-def _frag():
-    return _FRAG % {'max_k': _MAX_K}
 
 
 def _expand3(lo, hi):
@@ -925,7 +920,7 @@ class ShapesBricksVisual(Visual):
     """Shapes in any planes, ray-traced through 3D bricks (prototype)."""
 
     def __init__(self) -> None:
-        super().__init__(vcode=_VERT, fcode=_frag())
+        super().__init__(vcode=_VERT, fcode=_FRAG % {'max_k': _MAX_K})
         self._corner_vbo = gloo.VertexBuffer(_box_template())
         self._draw_mode = 'triangles'
         p = self.shared_program
@@ -936,11 +931,9 @@ class ShapesBricksVisual(Visual):
         self._box = None
         self._sh = None
         self._grid = None
-        self.stats = {}
         self.last_edit = None  # ('full' or 'incremental', bricks rebuilt)
         self._cap = 0
         self._top = 0
-        self._rows = 0
         self._d = np.zeros((0, 4), np.float32)
         self._bricks = np.zeros((0, 4), np.float32)
         self._tex = self._tex_bricks = self._tex_coarse = None
@@ -999,7 +992,7 @@ class ShapesBricksVisual(Visual):
         all_k = np.arange(len(sh['paths']))
         sh['aabb'], v3 = _aabb(sh, all_k)
         n_s = len(sh['paths'])
-        stack = _stack(sh) if _ANISO else None
+        stack = _stack(sh)
         # (within the budget: else coarser bricks, as large shapes are
         # listed in every brick they cover)
         for coarsen in 1.5 ** np.arange(12):
@@ -1016,26 +1009,27 @@ class ShapesBricksVisual(Visual):
         self._sh = sh
         self._cap = cap
         self._top = 5 * self._cap
-        self._rows = -(-int(need * 1.5) // _TEX_WIDTH) + 1
-        self._d = np.zeros((self._rows * _TEX_WIDTH, 4), np.float32)
+        rows = -(-int(need * 1.5) // _TEX_WIDTH) + 1
+        self._d = np.zeros((rows * _TEX_WIDTH, 4), np.float32)
         self._bricks = np.zeros((n[2] * n[1] * n[0], 4), np.float32)
         self._write_shapes(np.arange(n_s), upload=False)
         self._append(out, (np.zeros(3, np.int64), n - 1), upload=False)
         p = self.shared_program
         self._tex = gloo.Texture2D(
-            self._d.reshape(self._rows, _TEX_WIDTH, 4),
+            self._d.reshape(rows, _TEX_WIDTH, 4),
             internalformat='rgba32f',
             interpolation='nearest',
         )
         p['u_data'] = self._tex
-        p['u_tex_shape'] = (_TEX_WIDTH, self._rows)
+        p['u_tex_shape'] = (_TEX_WIDTH, rows)
+        bricks = _rows(self._bricks)
         self._tex_bricks = gloo.Texture2D(
-            _rows(self._bricks),
+            bricks,
             internalformat='rgba32f',
             interpolation='nearest',
         )
         p['u_bricks'] = self._tex_bricks
-        p['u_bricks_shape'] = _rows(self._bricks).shape[1::-1]
+        p['u_bricks_shape'] = bricks.shape[1::-1]
         self._tex_coarse = None
         self._upload_coarse()
         p['u_margin'] = float(grid['margin'])
@@ -1049,17 +1043,6 @@ class ShapesBricksVisual(Visual):
         self._box = (grid['g0'], grid['g0'] + n * grid['b'])
         self._n = n_s
         self.last_edit = ('full', len(self._bricks))
-        self._stats()
-
-    def _stats(self):
-        cnt = self._bricks[:, 1]
-        self.stats = {
-            'grid': tuple(self._grid['n'].tolist()),
-            'entries': int(cnt.sum()),
-            'texels': int(self._top),
-            'max_per_brick': int(cnt.max(initial=0)),
-            'over_max_k': int((cnt > _MAX_K).sum()),
-        }
 
     def _write_shapes(self, ks, upload=True):
         ks = np.asarray(ks, np.int64)
@@ -1072,7 +1055,7 @@ class ShapesBricksVisual(Visual):
         tab[ks, 1, :3] = sh['ux'][ks]
         tab[ks, 1, 3] = sh['closed'][ks]
         tab[ks, 2, :3] = sh['uy'][ks]
-        tab[ks, 2, 3] = sh['hw'][ks] + self._grid['margin']
+        tab[ks, 2, 3] = 0
         tab[ks, 3] = sh['fill'][ks]
         tab[ks, 4] = sh['edge'][ks]
         if upload:
@@ -1170,21 +1153,23 @@ class ShapesBricksVisual(Visual):
         m = n_old
         grid = self._grid
         tol = 1e-9 * float(np.max(grid['n'] * grid['b']))
-        changed = np.flatnonzero(
-            np.array(
-                [
-                    sh['sources'][k] is None
-                    or sh['sources'][k] is not old['sources'][k]
-                    for k in range(m)
-                ],
-                bool,
-            )
-            | (sh['closed'][:m] != old['closed'][:m])
+        # (moved to another plane, or a new width or closedness)
+        moved = (
+            (sh['closed'][:m] != old['closed'][:m])
             | (sh['hw'][:m] != old['hw'][:m])
             | np.any(np.abs(sh['o'][:m] - old['o'][:m]) > tol, axis=1)
             | np.any(np.abs(sh['ux'][:m] - old['ux'][:m]) > 1e-12, axis=1)
             | np.any(np.abs(sh['uy'][:m] - old['uy'][:m]) > 1e-12, axis=1)
-        ).tolist()
+        )
+        edited = np.array(
+            [
+                sh['sources'][k] is None
+                or sh['sources'][k] is not old['sources'][k]
+                for k in range(m)
+            ],
+            bool,
+        )
+        changed = np.flatnonzero(edited | moved).tolist()
         if n > m:
             changed.append(m)
         if len(changed) > max(8, n // 64):
@@ -1228,17 +1213,9 @@ class ShapesBricksVisual(Visual):
         # plane: only around its edges that moved, as which bricks are
         # inside it changes only between the old and new edges)
         boxes, rr, olds = [], [], []
-        same = np.flatnonzero(
-            (sh['closed'][:m] == old['closed'][:m])
-            & (sh['hw'][:m] == old['hw'][:m])
-            & np.all(np.abs(sh['o'][:m] - old['o'][:m]) <= tol, axis=1)
-            & np.all(np.abs(sh['ux'][:m] - old['ux'][:m]) <= 1e-12, axis=1)
-            & np.all(np.abs(sh['uy'][:m] - old['uy'][:m]) <= 1e-12, axis=1)
-        )
-        same = set(same.tolist())
         for k in changed:
             pts = None
-            if k in same:
+            if k < m and not moved[k]:
                 pts = _moved(
                     old['paths'][k], sh['paths'][k], sh['closed'][k], tol
                 )
@@ -1281,10 +1258,18 @@ class ShapesBricksVisual(Visual):
         if not self._append(out, (lo, hi)):
             return False  # (no room: rebuilt)
         n_b = int(np.prod(hi - lo + 1))
-        self._tex_bricks.set_data(_rows(self._bricks))
+        # (the rows of the bricks of rect, in z, y, x order)
+        nb = self._grid['n']
+        first = int((lo[2] * nb[1] + lo[1]) * nb[0] + lo[0])
+        last = int((hi[2] * nb[1] + hi[1]) * nb[0] + hi[0])
+        w = min(len(self._bricks), _TEX_WIDTH)
+        r0, r1 = first // w, last // w + 1
+        rows = _rows(self._bricks[r0 * w : r1 * w])
+        if rows.shape[1] < w:  # (one partial row)
+            rows = np.pad(rows, ((0, 0), (0, w - rows.shape[1]), (0, 0)))
+        self._tex_bricks.set_data(rows, offset=(r0, 0))
         self._upload_coarse()
         self.last_edit = ('incremental', n_b)
-        self._stats()
         return True
 
     @property

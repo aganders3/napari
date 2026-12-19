@@ -91,8 +91,7 @@ class Ellipse(Shape):
         return triangulate_ellipse(self.data[:, plane])[0]
 
     def _outline_points(self, data):
-        # (the first vertex is the center, the last one repeats the first
-        # vertex of the outline)
+        # (see _update_displayed_data)
         return triangulate_ellipse(data)[0][1:-1]
 
     def _update_displayed_data(self) -> None:
@@ -102,9 +101,10 @@ class Ellipse(Shape):
         vertices, triangles = triangulate_ellipse(self.data_displayed)
         # (the first vertex is the center, the last one repeats the first
         # vertex of the outline)
-        self._set_outline(vertices[1:-1])
+        outline = vertices[1:-1]
+        self._set_outline(outline)
         if _meshes_enabled():
-            self._set_meshes(vertices[1:-1], face=False)
+            self._set_meshes(outline, face=False)
             self._face_vertices = vertices
             self._face_triangles = triangles
         else:

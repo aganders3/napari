@@ -2547,6 +2547,7 @@ class Shapes(Layer):
         meshes (bricks), and redraw."""
         self._data_view._remesh()
         self._clean_outline_cache()
+        # (hidden layers too: refresh only redraws visible ones)
         self.events.set_data()
         self.refresh()
 

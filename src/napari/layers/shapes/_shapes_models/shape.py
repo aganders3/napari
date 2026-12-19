@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import sys
 from abc import ABC, abstractmethod
 from functools import cached_property
@@ -49,6 +50,14 @@ TRIANGULATION_BACKEND = TriangulationBackend.pure_python
 def _is_orthogonal(transform: npt.NDArray) -> bool:
     """Check if a linear transform is a rotation and/or a reflection."""
     return np.allclose(transform @ transform.T, np.eye(transform.shape[0]))
+
+
+@functools.cache
+def _empty(n: int, dtype=np.float32) -> npt.NDArray:
+    """A shared, read-only (0, n) array."""
+    out = np.empty((0, n), dtype=dtype)
+    out.flags.writeable = False
+    return out
 
 
 class Shape(ABC):
@@ -138,17 +147,11 @@ class Shape(ABC):
         self._ndisplay = ndisplay
         self.slice_key: npt.NDArray
 
-        self._face_vertices: CoordinateArray = np.empty(
-            (0, self.ndisplay), dtype=np.float32
-        )
-        self._face_triangles: TriangleArray = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
-        self._edge_vertices: CoordinateArray = np.empty(
-            (0, self.ndisplay), dtype=np.float32
-        )
-        self._edge_offsets: CoordinateArray = np.empty(
-            (0, self.ndisplay), dtype=np.float32
-        )
-        self._edge_triangles: TriangleArray = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+        self._face_vertices: CoordinateArray = _empty(self.ndisplay)
+        self._face_triangles: TriangleArray = _empty(3, np.uint32)  # pyrefly: ignore [bad-assignment]
+        self._edge_vertices: CoordinateArray = _empty(self.ndisplay)
+        self._edge_offsets: CoordinateArray = _empty(self.ndisplay)
+        self._edge_triangles: TriangleArray = _empty(3, np.uint32)  # pyrefly: ignore [bad-assignment]
         self._box: BoxArray = np.empty((9, 2), dtype=np.float32)
 
         self._closed = False
@@ -308,13 +311,13 @@ class Shape(ABC):
         return self._edge_vertices.shape[0]
 
     def _set_empty_edge(self) -> None:
-        self._edge_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
-        self._edge_offsets = np.empty((0, self.ndisplay), dtype=np.float32)
-        self._edge_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+        self._edge_vertices = _empty(self.ndisplay)
+        self._edge_offsets = _empty(self.ndisplay)
+        self._edge_triangles = _empty(3, np.uint32)  # pyrefly: ignore [bad-assignment]
 
     def _set_empty_face(self) -> None:
-        self._face_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
-        self._face_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+        self._face_vertices = _empty(self.ndisplay)
+        self._face_triangles = _empty(3, np.uint32)  # pyrefly: ignore [bad-assignment]
 
     def _set_meshes_compiled_3d(
         self,

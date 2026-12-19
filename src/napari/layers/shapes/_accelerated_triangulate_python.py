@@ -229,22 +229,21 @@ def create_box_from_bounding_py(bounding_box: npt.NDArray) -> npt.NDArray:
         the corners and midpoints of the box in clockwise order starting in the
         upper-left corner. The last point is the center of the box
     """
-    tl = bounding_box[(0, 0), (0, 1)]
-    br = bounding_box[(1, 1), (0, 1)]
-    tr = bounding_box[(1, 0), (0, 1)]
-    bl = bounding_box[(0, 1), (0, 1)]
+    (x0, y0), (x1, y1) = bounding_box[:2, :2].tolist()
+    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
     return np.array(
         [
-            tl,
-            (tl + tr) / 2,
-            tr,
-            (tr + br) / 2,
-            br,
-            (br + bl) / 2,
-            bl,
-            (bl + tl) / 2,
-            (tl + br) / 2,
-        ]
+            [x0, y0],
+            [mx, y0],
+            [x1, y0],
+            [x1, my],
+            [x1, y1],
+            [mx, y1],
+            [x0, y1],
+            [x0, my],
+            [mx, my],
+        ],
+        dtype=bounding_box.dtype,
     )
 
 

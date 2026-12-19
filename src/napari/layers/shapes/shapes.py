@@ -580,6 +580,11 @@ class Shapes(Layer):
         self._selected_data.events.items_changed.connect(
             self._clean_outline_cache
         )
+        # (after the setting updated the renderer: see
+        # napari.settings._experimental)
+        get_settings().experimental.events.shapes_renderer.connect(
+            self._on_renderer_change, position='last'
+        )
 
         self._status = self.mode
 
@@ -2536,6 +2541,14 @@ class Shapes(Layer):
             extent=extent,
             force=force,
         )
+
+    def _on_renderer_change(self) -> None:
+        """Switch renderer: triangulate the shapes (mesh) or drop their
+        meshes (bricks), and redraw."""
+        self._data_view._remesh()
+        self._clean_outline_cache()
+        self.events.set_data()
+        self.refresh()
 
     def _clean_outline_cache(self):
         self._outlines_cache.clear()

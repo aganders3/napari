@@ -28,6 +28,7 @@ from napari.layers.shapes.shape_types import (
     CoordinateArray,
     TriangleArray,
 )
+from napari.utils.shapes_renderer import ShapesRenderer
 from napari.utils.triangulation_backend import TriangulationBackend
 
 try:
@@ -44,6 +45,13 @@ except ImportError:
 
 
 TRIANGULATION_BACKEND = TriangulationBackend.pure_python
+# (see napari.utils.shapes_renderer)
+SHAPES_RENDERER = ShapesRenderer.mesh
+
+
+def _meshes_enabled() -> bool:
+    """Whether shapes are triangulated (only the mesh renderer needs it)."""
+    return ShapesRenderer.mesh == SHAPES_RENDERER
 
 
 def _is_orthogonal(transform: npt.NDArray) -> bool:
@@ -97,6 +105,21 @@ def _inside_polygon(point, a, b) -> bool:
     a, b = a[crosses], b[crosses]
     x = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
     return bool(np.count_nonzero(x > point[0]) % 2)
+
+
+def path_plane(path) -> tuple[npt.NDArray, npt.NDArray] | None:
+    """(point, unit normal) of the plane of a 3D path, or None if it is not
+    planar (or degenerate)."""
+    path = np.asarray(path, dtype=float)
+    if len(path) < 3:
+        return None
+    center = path.mean(axis=0)
+    _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
+    if sv[1] <= 1e-9 * max(sv[0], 1e-30):
+        return None  # collinear
+    if sv[2] > 1e-5 * sv[0]:
+        return None
+    return center, vt[2]
 
 
 class Shape(ABC):
@@ -369,6 +392,10 @@ class Shape(ABC):
         self._edge_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
         self._edge_offsets = np.empty((0, self.ndisplay), dtype=np.float32)
         self._edge_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+
+    def _set_empty_meshes(self) -> None:
+        self._set_empty_edge()
+        self._set_empty_face()
 
     def _set_empty_face(self) -> None:
         self._face_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
@@ -704,6 +731,22 @@ class Shape(ABC):
     ) -> tuple[CoordinateArray, CoordinateArray, TriangleArray]:
         return bermuda.triangulate_path_edge(data, closed=closed)  # pyrefly: ignore[missing-attribute]
 
+    def _outline_points(self, data: CoordinateArray) -> CoordinateArray:
+        """The outline of the shape from its vertices in some dims (data:
+        (N, D))."""
+        return data
+
+    def _outline_in(self, dims) -> CoordinateArray:
+        """The outline of the shape in dims (any number of them, in order;
+        cached until the shape changes)."""
+        outlines = self.__dict__.setdefault('_outlines', {})
+        key = tuple(int(d) for d in dims)
+        if key not in outlines:
+            outlines[key] = np.asarray(
+                self._outline_points(self.data[:, list(key)]), dtype=float
+            )
+        return outlines[key]
+
     def _set_outline(self, data: CoordinateArray, closed: bool = True) -> None:
         """Set the outline of the shape (the face is its inside, if filled)."""
         self._edge_path = np.asarray(data)
@@ -725,16 +768,7 @@ class Shape(ABC):
     def _plane(self) -> tuple[npt.NDArray, npt.NDArray] | None:
         """(point, unit normal) of the plane of a displayed 3D outline, or
         None if it is not planar (or degenerate)."""
-        path = np.asarray(self._edge_path, dtype=float)
-        if len(path) < 3:
-            return None
-        center = path.mean(axis=0)
-        _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
-        if sv[1] <= 1e-9 * max(sv[0], 1e-30):
-            return None  # collinear
-        if sv[2] > 1e-5 * sv[0]:
-            return None
-        return center, vt[2]
+        return path_plane(self._edge_path)
 
     def _intersect_ray(
         self, position: npt.NDArray, direction: npt.NDArray
@@ -808,7 +842,7 @@ class Shape(ABC):
             # edge triangulation stays valid and only needs to be moved.
             self._edge_vertices = self._edge_vertices @ transform.T
             self._edge_offsets = self._edge_offsets @ transform.T
-        else:
+        elif _meshes_enabled():
             # Other transforms change the angles between segments, so the
             # edge joins need to be recomputed.
             points = self.data_displayed
@@ -1012,6 +1046,7 @@ class Shape(ABC):
         return self.data[:, plane]
 
     def _clean_cache(self) -> None:
+        self.__dict__.pop('_outlines', None)
         if 'dims_displayed' in self.__dict__:
             del self.__dict__['dims_displayed']
         if 'data_displayed' in self.__dict__:

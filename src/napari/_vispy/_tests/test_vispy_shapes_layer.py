@@ -1,11 +1,75 @@
 import numpy as np
+import pytest
 
 from napari._vispy.layers.shapes import VispyShapesLayer
 from napari._vispy.utils.qt_font import FontInfo
 from napari.components import Dims
 from napari.layers import Shapes
+from napari.settings import get_settings
 
 SQUARE = np.array([[0, 0], [0, 10], [10, 10], [10, 0]])
+
+
+@pytest.fixture
+def bricks_renderer():
+    get_settings().experimental.shapes_renderer = 'bricks'
+
+
+@pytest.mark.usefixtures('bricks_renderer')
+def test_shapes_are_drawn_once_data_is_added():
+    layer = Shapes()
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+
+    assert vispy_layer.node.shape_bricks.n_shapes == 0
+
+    layer.add(SQUARE)
+    assert vispy_layer.node.shape_bricks.n_shapes == 1
+
+    layer.data = []
+    assert vispy_layer.node.shape_bricks.n_shapes == 0
+
+
+@pytest.mark.usefixtures('bricks_renderer')
+def test_3d_shapes_are_drawn_in_their_planes():
+    """Planar shapes are drawn in bricks (in any planes); the others as
+    lines."""
+    square_z0 = np.pad(SQUARE, ((0, 0), (1, 0)))
+    square_z5 = np.pad(SQUARE, ((0, 0), (1, 0)), constant_values=5)
+    tilted = np.array([[0, 0, 0], [5, 10, 0], [5, 10, 10], [0, 0, 10]])
+    not_planar = np.array([[0, 0, 0], [5, 10, 0], [0, 10, 10], [5, 0, 10]])
+    layer = Shapes([square_z0, square_z5, tilted, not_planar])
+    layer._slice_dims(Dims(ndim=3, ndisplay=3))
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+
+    assert vispy_layer.node.shape_bricks.n_shapes == 3
+    assert vispy_layer.node.shape_edges.visible
+
+
+def test_renderer_switches_live():
+    """Changing the setting redraws existing layers with the other
+    renderer, and only the mesh renderer triangulates."""
+    layer = Shapes([SQUARE, SQUARE + 20], shape_type='polygon')
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+    node = vispy_layer.node
+    assert node.shape_faces.visible
+    assert node.shape_bricks.n_shapes == 0
+    assert len(layer._data_view._mesh.vertices) > 0
+
+    get_settings().experimental.shapes_renderer = 'bricks'
+    assert not node.shape_faces.visible
+    assert node.shape_bricks.n_shapes == 2
+    assert len(layer._data_view._mesh.vertices) == 0
+    assert all(len(s._face_vertices) == 0 for s in layer._data_view.shapes)
+    # (picking does not need the meshes)
+    assert layer._data_view.inside([5, 5]) == 0
+
+    layer.add(SQUARE + 40, shape_type='polygon')
+    assert node.shape_bricks.n_shapes == 3
+
+    get_settings().experimental.shapes_renderer = 'mesh'
+    assert node.shape_faces.visible
+    assert node.shape_bricks.n_shapes == 0
+    assert len(layer._data_view._mesh.displayed_triangles) > 0
 
 
 def test_empty_shape_faces_are_hidden_until_data_is_added():

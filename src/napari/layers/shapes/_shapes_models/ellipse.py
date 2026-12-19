@@ -2,7 +2,11 @@ from typing import Literal
 
 import numpy as np
 
-from napari.layers.shapes._shapes_models.shape import Shape, _is_orthogonal
+from napari.layers.shapes._shapes_models.shape import (
+    Shape,
+    _is_orthogonal,
+    _meshes_enabled,
+)
 from napari.layers.shapes._shapes_utils import (
     center_radii_to_corners,
     rectangle_to_box,
@@ -86,6 +90,11 @@ class Ellipse(Shape):
     def _vertices_for_mask(self, plane) -> np.ndarray:
         return triangulate_ellipse(self.data[:, plane])[0]
 
+    def _outline_points(self, data):
+        # (the first vertex is the center, the last one repeats the first
+        # vertex of the outline)
+        return triangulate_ellipse(data)[0][1:-1]
+
     def _update_displayed_data(self) -> None:
         """Update the data that is to be displayed."""
         # Build boundary vertices with num_segments
@@ -94,9 +103,12 @@ class Ellipse(Shape):
         # (the first vertex is the center, the last one repeats the first
         # vertex of the outline)
         self._set_outline(vertices[1:-1])
-        self._set_meshes(vertices[1:-1], face=False)
-        self._face_vertices = vertices
-        self._face_triangles = triangles
+        if _meshes_enabled():
+            self._set_meshes(vertices[1:-1], face=False)
+            self._face_vertices = vertices
+            self._face_triangles = triangles
+        else:
+            self._set_empty_meshes()
         # The data displayed are in this case the four corners
         self._box = rectangle_to_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
 
@@ -110,7 +122,7 @@ class Ellipse(Shape):
         transform : np.ndarray
             2x2 array specifying linear transform.
         """
-        if _is_orthogonal(transform):
+        if _is_orthogonal(transform) or not _meshes_enabled():
             super().transform(transform)
             return
         self._box = self._box @ transform.T

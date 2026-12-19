@@ -2,7 +2,7 @@ from typing import Literal
 
 import numpy as np
 
-from napari.layers.shapes._shapes_models.shape import Shape
+from napari.layers.shapes._shapes_models.shape import Shape, _meshes_enabled
 from napari.layers.shapes._shapes_utils import create_box
 
 
@@ -75,7 +75,10 @@ class Line(Shape):
         # For path connect every all data
         self._clean_cache()
         self._set_outline(self.data_displayed, closed=False)
-        self._set_meshes(self.data_displayed, face=False, closed=False)
+        if _meshes_enabled():
+            self._set_meshes(self.data_displayed, face=False, closed=False)
+        else:
+            self._set_empty_meshes()
         # in this case we have only 2D data (based on docstring)
         self._box = create_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
 

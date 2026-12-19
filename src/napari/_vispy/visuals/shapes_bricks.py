@@ -878,6 +878,31 @@ def _gather(planes):
     return sh
 
 
+def _moved(old, new, closed, tol):
+    """The points of old and new paths on the edges that differ (a run of
+    points edited, inserted or deleted), or None (most of the path)."""
+    n0, n1 = len(old), len(new)
+    m = min(n0, n1)
+    if m < 3:
+        return None
+    diff = np.any(np.abs(old[:m] - new[:m]) > tol, axis=1)
+    pre = int(np.argmax(diff)) if diff.any() else m
+    diff = np.any(np.abs(old[n0 - m :][::-1] - new[n1 - m :][::-1]) > tol, 1)
+    suf = int(np.argmax(diff)) if diff.any() else m
+    suf = min(suf, m - pre)
+    if n0 == n1 and pre == m:
+        return np.zeros((0, 2))
+    # (the points from the one before the run to the one after it)
+    out = []
+    for q, nq in ((old, n0), (new, n1)):
+        i = np.arange(pre - 1, nq - suf + 1)
+        if 2 * len(i) > nq:
+            return None
+        i = i % nq if closed else i[(i >= 0) & (i < nq)]
+        out.append(q[i])
+    return np.vstack(out)
+
+
 def _aabb(sh, ks):
     """Bounding boxes (3D) of shapes ks (lo, hi: (n, 6)) and their points."""
     ks = np.asarray(ks, np.int64)
@@ -1199,15 +1224,46 @@ class ShapesBricksVisual(Visual):
                 self._write_shapes(recolor)
             self.last_edit = ('incremental', 0)
             return True
-        # the bricks around the old and new outlines
-        boxes = [sh['aabb'][changed]]
-        rr = [reach[changed]]
-        olds = [k for k in changed if k < m]
+        # the bricks around the old and new outlines (of a shape in the same
+        # plane: only around its edges that moved, as which bricks are
+        # inside it changes only between the old and new edges)
+        boxes, rr, olds = [], [], []
+        same = np.flatnonzero(
+            (sh['closed'][:m] == old['closed'][:m])
+            & (sh['hw'][:m] == old['hw'][:m])
+            & np.all(np.abs(sh['o'][:m] - old['o'][:m]) <= tol, axis=1)
+            & np.all(np.abs(sh['ux'][:m] - old['ux'][:m]) <= 1e-12, axis=1)
+            & np.all(np.abs(sh['uy'][:m] - old['uy'][:m]) <= 1e-12, axis=1)
+        )
+        same = set(same.tolist())
+        for k in changed:
+            pts = None
+            if k in same:
+                pts = _moved(
+                    old['paths'][k], sh['paths'][k], sh['closed'][k], tol
+                )
+            if pts is None:
+                boxes.append(sh['aabb'][k])
+                rr.append(reach[k])
+                if k < m:
+                    olds.append(k)
+            elif len(pts):
+                p3 = (
+                    sh['o'][k]
+                    + pts[:, :1] * sh['ux'][k]
+                    + pts[:, 1:] * sh['uy'][k]
+                )
+                boxes.append(np.r_[p3.min(0), p3.max(0)])
+                rr.append(reach[k])
         if olds:
-            boxes.append(old['aabb'][olds])
-            rr.append(old['hw'][olds] + grid['margin'])
+            boxes += list(old['aabb'][olds])
+            rr += list(old['hw'][olds] + grid['margin'])
+        if not boxes:
+            self._write_shapes(sorted(set(changed) | set(recolor.tolist())))
+            self.last_edit = ('incremental', 0)
+            return True
         boxes = np.vstack(boxes)
-        rr = np.concatenate(rr)[:, None] + half
+        rr = np.asarray(rr, np.float64)[:, None] + half
         ok = np.all(np.isfinite(boxes), axis=1)
         boxes, rr = boxes[ok], rr[ok]
         lo = np.floor((boxes[:, :3] - rr - g0) / b).astype(np.int64).min(0)

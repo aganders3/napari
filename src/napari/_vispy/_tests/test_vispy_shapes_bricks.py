@@ -108,6 +108,54 @@ def test_incremental_edits_match_a_full_build(tilt):
     assert kinds.count('incremental') > len(kinds) // 2
 
 
+def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
+    rng = np.random.default_rng(1)
+    t = np.linspace(0, 2 * np.pi, 400, endpoint=False)
+    r = 40 * (1 + 0.2 * np.sin(9 * t))
+    big = np.c_[50 + r * np.cos(t), 50 + r * np.sin(t)]
+    small = [np.array([[5.0, 5], [12, 5], [12, 12]]) + 80 * rng.random(2)]
+    paths = [big] + small
+
+    def planes():
+        k = len(paths)
+        return [
+            (
+                'a',
+                np.eye(4),
+                {
+                    'paths': list(paths),
+                    'closed': np.ones(k, bool),
+                    'fill_color': np.tile([1, 0, 0, 0.5], (k, 1)),
+                    'edge_color': np.ones((k, 4)),
+                    'edge_width': np.full(k, 1.0),
+                    'sources': list(paths),
+                    'z': np.zeros(k),
+                },
+            )
+        ]
+
+    v = sb.ShapesBricksVisual()
+    v.set_planes(planes())
+    total = int(np.prod(v._grid['n']))
+    for it in range(12):
+        q = paths[0].copy()
+        i = int(rng.integers(len(q)))
+        if it % 4 == 1:  # insert a point
+            q = np.insert(
+                q, i, (q[i] + q[i - 1]) / 2 + rng.uniform(-2, 2, 2), 0
+            )
+        elif it % 4 == 2:  # delete one
+            q = np.delete(q, i, 0)
+        else:  # move one (across the start too)
+            i = (0, len(q) - 1)[it % 2] if it < 4 else i
+            q[i] += rng.uniform(-3, 3, 2)
+        paths[0] = q
+        v.set_planes(planes())
+        assert v.last_edit[0] == 'incremental', it
+        assert v.last_edit[1] < total / 4, it
+        assert _lists(v) == _lists(_rebuilt(v, planes())), it
+
+
 @pytest.mark.parametrize(
     ('renderer', 'ndisplay', 'bricks'),
     [('bricks', 3, 1), ('bricks', 2, 1), ('mesh', 3, 0), ('mesh', 2, 0)],

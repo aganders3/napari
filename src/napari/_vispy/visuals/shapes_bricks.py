@@ -608,6 +608,60 @@ def _expand3(lo, hi):
     return item, lo[item] + ijk
 
 
+def _edge_bricks(a, b, grow, g0, size, lo, hi, s):
+    """The bricks (within lo..hi) whose box, grown by grow (per segment and
+    axis), meets segment a -> b: (segment, ijk).
+
+    For each row of bricks along axis s (each brick across it, of the
+    segment's bounding box), the run of bricks along s that the part of the
+    segment in the (grown) row spans."""
+    p, q = [i for i in range(3) if i != s]
+    blo = np.floor((np.minimum(a, b) - grow - g0) / size).astype(np.int64)
+    bhi = np.floor((np.maximum(a, b) + grow - g0) / size).astype(np.int64)
+    blo, bhi = np.maximum(blo, lo), np.minimum(bhi, hi)
+    dims = np.maximum(bhi - blo + 1, 0)
+    cnt = dims[:, p] * dims[:, q]
+    item = np.repeat(np.arange(len(a)), cnt)
+    local = np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    row = {p: blo[item, p] + local % dims[item, p]}
+    row[q] = blo[item, q] + local // dims[item, p]
+    # (the part of the segment in the row: t0..t1)
+    t0 = np.zeros(len(item))
+    t1 = np.ones(len(item))
+    for ax in (p, q):
+        g = grow[item, ax]
+        w0 = g0[ax] + row[ax] * size[ax] - g
+        w1 = w0 + size[ax] + 2 * g
+        av = a[item, ax]
+        dv = b[item, ax] - av
+        flat = dv == 0
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ta, tb = (w0 - av) / dv, (w1 - av) / dv
+        off = flat & ((av < w0) | (av > w1))
+        t0 = np.maximum(t0, np.where(flat, -np.inf, np.minimum(ta, tb)))
+        t1 = np.minimum(t1, np.where(flat, np.inf, np.maximum(ta, tb)))
+        t1[off] = -np.inf
+    keep = t0 <= t1
+    item, t0, t1 = item[keep], t0[keep], t1[keep]
+    row = {ax: v[keep] for ax, v in row.items()}
+    xa = a[item, s] + t0 * (b[item, s] - a[item, s])
+    xb = a[item, s] + t1 * (b[item, s] - a[item, s])
+    g = grow[item, s]
+    i0 = np.floor((np.minimum(xa, xb) - g - g0[s]) / size[s]).astype(np.int64)
+    i1 = np.floor((np.maximum(xa, xb) + g - g0[s]) / size[s]).astype(np.int64)
+    i0 = np.maximum(i0, blo[item, s])
+    i1 = np.minimum(i1, bhi[item, s])
+    run = np.maximum(i1 - i0 + 1, 0)
+    r = np.repeat(np.arange(len(item)), run)
+    ijk = np.empty((len(r), 3), np.int64)
+    ijk[:, s] = (
+        i0[r] + np.arange(len(r)) - np.repeat(np.cumsum(run) - run, run)
+    )
+    ijk[:, p] = row[p][r]
+    ijk[:, q] = row[q][r]
+    return item[r], ijk
+
+
 def _seg_dist3(c, a, b):
     e = b - a
     ee = np.maximum((e * e).sum(1), 1e-30)
@@ -753,7 +807,8 @@ def build_bricks(shapes, grid, rect=None):
 
     shapes: dict of per-shape arrays (draw order, bottom first): o, ux, uy
     (n, 3): origin and axes of the plane; paths (list of (m, 2), in the
-    plane); closed, hw; ids: the index of each (default: 0..n-1). grid: see
+    plane); closed, hw; ids: the index of each (increasing; default:
+    0..n-1). grid: see
     make_grid; rect: (lo, hi) bricks (inclusive, (3,) each; None: all).
     The shapes must include all those within reach of rect.
     """
@@ -767,7 +822,6 @@ def build_bricks(shapes, grid, rect=None):
     g0, b, n, margin = grid['g0'], grid['b'], grid['n'], grid['margin']
     rlo, rhi = (np.zeros(3, np.int64), n - 1) if rect is None else rect
     reach = hw + margin
-    half = 0.5 * float(np.linalg.norm(b))
     empty = {
         'segs': np.zeros((0, 4), np.float32),
         'ent': tuple(np.zeros(0, t) for t in (int, int, bool, int, int))
@@ -782,19 +836,19 @@ def build_bricks(shapes, grid, rect=None):
     nxt[first + lengths - 1] = first
     v3 = o[sid] + verts[:, :1] * ux[sid] + verts[:, 1:] * uy[sid]
 
-    # --- edges (stroked; fill-only bridge pairs cancel) -> bricks nearby
+    # --- edges (stroked; fill-only bridge pairs cancel) -> bricks nearby:
+    # within reach of the brick, exactly along its thinnest axis, and
+    # across it, from its center less half its diagonal there
     e = np.flatnonzero(kind > 1.5)
     a3, b3 = v3[e], v3[nxt[e]]
-    r = reach[sid[e]] + half
-    elo = np.floor((np.minimum(a3, b3) - r[:, None] - g0) / b).astype(np.int64)
-    ehi = np.floor((np.maximum(a3, b3) + r[:, None] - g0) / b).astype(np.int64)
-    elo, ehi = np.maximum(elo, rlo), np.minimum(ehi, rhi)
-    item, ijk = _expand3(elo, ehi)
-    cen = g0 + (ijk + 0.5) * b
-    # (within reach of the brick: exactly along its thinnest axis, and
-    # across it, from its center less half its diagonal there)
     k = int(np.argmin(b))
     o2 = [i for i in range(3) if i != k]
+    # (candidates: the bricks whose box, grown by that, meets the edge)
+    grow = np.repeat(reach[sid[e]][:, None], 3, axis=1)
+    grow[:, o2] += 0.5 * float(np.linalg.norm(b[o2]))
+    grow += 1e-7 * float(np.max(n * b))
+    item, ijk = _edge_bricks(a3, b3, grow, g0, b, rlo, rhi, o2[0])
+    cen = g0 + (ijk + 0.5) * b
     ai, bi = a3[item], b3[item]
     dk = np.maximum(
         np.maximum(
@@ -826,22 +880,25 @@ def build_bricks(shapes, grid, rect=None):
     k2, ijk2 = k2[ok], ijk2[ok]
     brick_s = (ijk2[:, 2] * n[1] + ijk2[:, 1]) * n[0] + ijk2[:, 0]
 
-    # --- entries: (brick, shape by id), segments sorted with them
+    # --- entries: (brick, shape), by brick, then by shape (the ids are
+    # increasing: the same order), segments sorted with them
     key_e = brick_e * n_s + sid[pe]
-    key_s = brick_s * n_s + k2
-    keys = np.unique(np.concatenate([key_e, key_s]))
-    ent_brick, ent_local = keys // n_s, keys % n_s
-    # (by brick, then by id)
-    order = np.lexsort((ids[ent_local], ent_brick))
-    keys, ent_brick, ent_local = (
-        keys[order],
-        ent_brick[order],
-        ent_local[order],
-    )
-    by_key = np.argsort(key_e, kind='stable')
+    by_key = _radix_argsort(key_e, int(n.prod() * n_s).bit_length())
     pe, key_e = pe[by_key], key_e[by_key]
-    pos = np.searchsorted(key_e, keys)
-    cnt = np.searchsorted(key_e, keys, side='right') - pos
+    run = np.flatnonzero(np.diff(key_e, prepend=-1) != 0)
+    # (and the closed shapes' bricks without edges: merged in, the two
+    # runs of sorted keys, then the duplicates dropped)
+    key_s = brick_s * n_s + k2
+    keys = np.concatenate([key_e[run], np.sort(key_s)])
+    pos = np.concatenate([run, np.zeros(len(key_s), np.int64)])
+    cnt = np.concatenate(
+        [np.diff(np.append(run, len(key_e))), np.zeros(len(key_s), np.int64)]
+    )
+    order = np.argsort(keys, kind='stable')
+    keys, pos, cnt = keys[order], pos[order], cnt[order]
+    first_of_key = np.diff(keys, prepend=-1) != 0
+    keys, pos, cnt = keys[first_of_key], pos[first_of_key], cnt[first_of_key]
+    ent_brick, ent_local = keys // n_s, keys % n_s
     # the reference point: the brick center projected onto the plane
     ijk_e = np.column_stack(
         [

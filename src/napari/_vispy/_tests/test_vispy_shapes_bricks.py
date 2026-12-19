@@ -376,3 +376,31 @@ def test_segments_are_sorted_by_distance_from_the_reference_point():
     dist = sb._seg_dist0(out['segs'])
     for f, c in zip(first, cnt, strict=True):
         assert np.all(np.diff(dist[f : f + c]) >= 0)
+
+
+def test_edge_bricks_finds_every_brick_an_edge_meets():
+    """(the runs of bricks along rows match testing every brick)"""
+    rng = np.random.default_rng(4)
+    a = rng.uniform(0, 20, (60, 3))
+    b = a + rng.normal(0, 6, (60, 3))
+    b[:10, 2] = a[:10, 2]  # (in a plane normal to an axis)
+    b[10:15] = a[10:15]  # (points)
+    grow = rng.uniform(0, 1.5, (60, 3))
+    g0, size = np.array([-5.0, -4.0, -6.0]), np.array([2.0, 1.5, 3.0])
+    lo, hi = np.array([1, 0, 2]), np.array([12, 18, 8])
+    item, ijk = sb._edge_bricks(a, b, grow, g0, size, lo, hi, 0)
+    got = set(zip(item.tolist(), map(tuple, ijk.tolist()), strict=True))
+    assert len(got) == len(item)
+    t = np.linspace(0, 1, 2001)[:, None]
+    expected = set()
+    for i in range(len(a)):
+        pts = a[i] + t * (b[i] - a[i])
+        for c in np.ndindex(*(hi - lo + 1)):
+            c = lo + np.array(c)
+            box0 = g0 + c * size - grow[i]
+            box1 = g0 + (c + 1) * size + grow[i]
+            if np.any(np.all((pts >= box0) & (pts <= box1), axis=1)):
+                expected.add((i, tuple(c.tolist())))
+    # (all those the edge meets; others only within rounding of the box)
+    assert expected <= got
+    assert len(got - expected) <= 0.01 * len(got)

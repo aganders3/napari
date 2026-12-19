@@ -749,3 +749,157 @@ def test_active_layer_highlight_visibility(qt_viewer):
     reselection_highlight_screenshot = qt_viewer.screenshot(flash=False)
     # check screenshot ignoring alpha
     assert reselection_highlight_screenshot[..., :-1].max() > 0
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('renderer', ['mesh', 'bricks'])
+def test_shapes_fill_edge_and_order(make_napari_viewer, renderer):
+    """Faces, edges and overlapping shapes are drawn in z order, with
+    either renderer (switched to after the layer is drawn)."""
+    from napari.settings import get_settings
+
+    viewer = make_napari_viewer(show=True)
+    viewer.add_shapes(
+        [
+            np.array([[0, 0], [0, 100], [100, 100], [100, 0]]),
+            np.array([[50, 50], [50, 150], [150, 150], [150, 50]]),
+        ],
+        shape_type='rectangle',
+        face_color=['red', 'lime'],
+        edge_color='blue',
+        edge_width=10,
+        opacity=1,
+    )
+    viewer.reset_view()
+    viewer.screenshot(canvas_only=True, flash=False)
+    get_settings().experimental.shapes_renderer = renderer
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+
+    def color_at(row, col):
+        # data coordinates to screenshot pixels
+        pos = np.array([row, col, 1])
+        canvas = viewer.window._qt_viewer.canvas
+        world_to_canvas = canvas.layer_to_visual[viewer.layers[0]].node
+        r, c = world_to_canvas.get_transform('visual', 'canvas').map(
+            pos[[1, 0, 2]]
+        )[:2][::-1]
+        scale = screenshot.shape[0] / canvas.size[0]
+        return screenshot[int(r * scale), int(c * scale), :3]
+
+    np.testing.assert_array_equal(color_at(25, 25), [255, 0, 0])
+    # the second shape is on top where they overlap
+    np.testing.assert_array_equal(color_at(75, 75), [0, 255, 0])
+    np.testing.assert_array_equal(color_at(125, 125), [0, 255, 0])
+    np.testing.assert_array_equal(color_at(0, 25), [0, 0, 255])
+    np.testing.assert_array_equal(color_at(-25, -25), [0, 0, 0])
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('renderer', ['mesh', 'bricks'])
+def test_shapes_cut_by_the_slice(make_napari_viewer, renderer):
+    """In a 2D view of 3D shapes, bricks draw the cut of a shape across the
+    slice: a square standing edge-on (in the plane x = 50) is a line at the
+    slice z = 60. Meshes only draw shapes in the slice (none here)."""
+    from napari.settings import get_settings
+
+    get_settings().experimental.shapes_renderer = renderer
+    viewer = make_napari_viewer(show=True)
+    a = np.array([[50, 20, 20], [50, 20, 80], [50, 80, 80], [50, 80, 20]])
+    b = np.array([[20, 20, 50], [20, 80, 50], [80, 80, 50], [80, 20, 50]])
+    layer = viewer.add_shapes(
+        [a, b],
+        shape_type='polygon',
+        face_color=['red', 'blue'],
+        edge_width=0,
+        opacity=1,
+    )
+    viewer.dims.set_point(0, 60)
+    viewer.reset_view()
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+    canvas = viewer.window._qt_viewer.canvas
+    node = canvas.layer_to_visual[layer].node
+    scale = screenshot.shape[0] / canvas.size[0]
+
+    def pixel(row, col):
+        c, r = node.get_transform('visual', 'canvas').map([col, row, 0])[:2]
+        return screenshot[int(r * scale), int(c * scale), :3]
+
+    # (along the cut, at any row of the square; nothing beside it)
+    on_line = np.array([pixel(row, 50) for row in (30, 50, 70)])
+    beside = np.array([pixel(row, 40) for row in (30, 50, 70)])
+    np.testing.assert_array_equal(beside, 0)
+    if renderer == 'bricks':
+        assert np.all(on_line[:, 2] > 100)
+        assert np.all(on_line[:, 0] == 0)
+    else:
+        np.testing.assert_array_equal(on_line, 0)
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize(('offset', 'pixel'), [(1e4, 1e-5), (1e6, 1e-3)])
+def test_shapes_precision_far_from_origin(make_napari_viewer, offset, pixel):
+    """Shapes far from the origin stay exact when zoomed in a lot (bricks
+    renderer).
+
+    Each pixel is compared with the polygon (its float32 vertices, as stored
+    by the layer) mapped through the view transform in float64.
+    """
+    from matplotlib.path import Path
+    from scipy.ndimage import binary_dilation
+
+    from napari.settings import get_settings
+
+    # (the mesh renderer is not exact there)
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    canvas = viewer.window._qt_viewer.canvas
+    canvas.size = (200, 200)
+    corner = np.float64(np.float32(offset + 0.5))
+    size = max(100 * pixel, 4 * float(np.spacing(np.float32(offset))))
+    tri = corner + size * np.array([[0, 0], [1, 0.37], [0.2, 1]])
+    layer = viewer.add_shapes(
+        [tri.astype(np.float32)],
+        shape_type='polygon',
+        face_color='white',
+        edge_width=0,
+        opacity=1,
+    )
+    node = canvas.layer_to_visual[layer].node
+    target = layer.data[0][0] + 0.3 * (layer.data[0][1] - layer.data[0][0])
+    viewer.camera.zoom = 1 / pixel
+    viewer.camera.center = tuple(target)
+    # the camera lands near (not exactly at) its center: correct it from the
+    # actual transform, so that the edge is in view
+    for _ in range(3):
+        viewer.screenshot(canvas_only=True, flash=False)
+        to_visual = node.transforms.get_transform('framebuffer', 'visual')
+        w, h = canvas._scene_canvas.physical_size
+        c = to_visual.map([[w / 2, h / 2, 0, 1]])[0]
+        actual = (c[:2] / c[3])[::-1]
+        center = np.array(viewer.camera.center[-2:]) + target - actual
+        viewer.camera.center = tuple(center)
+
+    drawn = viewer.screenshot(canvas_only=True, flash=False)[..., 0] > 127
+    h, w = drawn.shape
+    to_visual = node.transforms.get_transform('framebuffer', 'visual')
+    rows, cols = np.mgrid[0:h, 0:w]
+    fb = np.column_stack(
+        [
+            cols.ravel() + 0.5,
+            h - (rows.ravel() + 0.5),
+            np.zeros(h * w),
+            np.ones(h * w),
+        ]
+    )
+    xy = to_visual.map(fb)
+    xy = xy[:, :2] / xy[:, 3:4]
+    verts = layer.data[0].astype(np.float64)[:, ::-1]
+    truth = Path(verts).contains_points(xy).reshape(h, w)
+    # the edge is in view
+    assert 0.01 < truth.mean() < 0.99
+    # (1 pixel around the edge is anti-aliased)
+    edge = binary_dilation(truth) & binary_dilation(~truth)
+    np.testing.assert_array_equal(drawn[~edge], truth[~edge])

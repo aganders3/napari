@@ -344,7 +344,7 @@ void main() {
             float gap = max(bk.z - max(za, zb), min(za, zb) - bk.w);
             if (gap > u_hw_max + 1.5 * px_at(t_out)) cnt = 0.0;
         }
-        for (int e = 0; e < 256; e++) {
+        for (int e = 0; e < 65536; e++) {
             if (float(e) >= cnt) break;
             float ei = bk.x + 2.0 * float(e);
             vec4 ent = fetch(ei);
@@ -410,7 +410,7 @@ void main() {
             float tray = 0.0;
             float seg0 = floor(ent.y + 0.5);
             float n_seg = floor(ent.z + 0.5);
-            for (int k = 0; k < 4096; k++) {
+            for (int k = 0; k < 1048576; k++) {
                 if (float(k) >= n_seg) break;
                 vec4 ab = fetch(seg0 + float(k));
                 vec2 a = ab.xy;

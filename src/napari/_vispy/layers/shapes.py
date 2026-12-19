@@ -560,12 +560,19 @@ def _group_by_plane(data_view, indices, paths3=None, keys=None):
     for i in indices:
         if keys is not None:
             key = keys[i]
+        elif paths3 is not None:
+            key = _plane_key(paths3[i])
         else:
-            key = _plane_key(
-                data_view.shapes[i]._edge_path[:, ::-1]
-                if paths3 is None
-                else paths3[i]
-            )
+            # (cached with the outline)
+            shape = data_view.shapes[i]
+            cached = shape.__dict__.get('_edge_plane_key')
+            if cached is None or cached[0] is not shape._edge_path:
+                cached = (
+                    shape._edge_path,
+                    _plane_key(shape._edge_path[:, ::-1]),
+                )
+                shape.__dict__['_edge_plane_key'] = cached
+            key = cached[1]
         if key is None:
             lines.append(i)
             continue

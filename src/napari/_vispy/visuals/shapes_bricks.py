@@ -921,6 +921,11 @@ class ShapesBricksVisual(Visual):
         if sh is None:
             self._n = 0
             self._sh = None
+            # (free the GPU memory: the next shapes rebuild it)
+            for tex in (self._tex, self._tex_bricks, self._tex_coarse):
+                if tex is not None:
+                    tex.delete()
+            self._tex = self._tex_bricks = self._tex_coarse = None
             self.update()
             return
         if not self._try_incremental(sh):

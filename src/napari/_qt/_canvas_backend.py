@@ -64,14 +64,8 @@ class CanvasBackend(Protocol):
         """Slot to call when the window moves to another screen."""
         ...
 
-    def create_layer_visual(self, layer: Layer, /) -> Any:
-        """Create the visual for ``layer``."""
-        ...
-
-    def add_layer_visual_mapping(
-        self, napari_layer: Layer, visual: Any, /
-    ) -> None:
-        """Register ``visual`` for ``napari_layer`` and add it to the scene."""
+    def add_visual_for_layer(self, layer: Layer, /) -> Any:
+        """Create the visual for ``layer``, add it to the scene and return it."""
         ...
 
     def dispatch_key_press(self, event: QKeyEvent, /) -> None:

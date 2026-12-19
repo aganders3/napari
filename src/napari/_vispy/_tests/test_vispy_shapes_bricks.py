@@ -162,3 +162,40 @@ def test_slice_changes_do_not_rebuild_the_bricks():
         vispy_layer._on_data_change()
         assert bricks.last_edit == ('incremental', 0)
         assert bricks._slab[1:3] == (z - 0.5, z + 0.5)
+
+
+@pytest.mark.parametrize(
+    ('point', 'margin', 'piece'),
+    [
+        # a dot where the path crosses the slice
+        (50, 0, (45, 50)),
+        # the stretch of it in the slab (faded away from the slice)
+        (30, 10, (20, 40)),
+        # (not in the slab)
+        (90, 0, None),
+    ],
+)
+def test_2d_view_cuts_paths_not_in_a_plane(point, margin, piece):
+    get_settings().experimental.shapes_renderer = 'bricks'
+    # (z, y, x): up through z, then in z = 80 (out of the plane z = y)
+    path = np.array([[10, 10, 10], [80, 80, 10], [80, 80, 50], [80, 40, 80]])
+    layer = Shapes([path], shape_type='path', edge_width=2)
+    dims = Dims(ndim=3, ndisplay=2, range=((0, 100, 1),) * 3)
+    dims.point = (point, 0, 0)
+    dims.margin_left = (margin, 0, 0)
+    dims.margin_right = (margin, 0, 0)
+    layer._slice_dims(dims)
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+    edges = vispy_layer.node.shape_edges
+    assert vispy_layer.node.shape_bricks.n_shapes == 0
+    assert edges.visible == (piece is not None)
+    if piece is None:
+        return
+    # (x, y): along y, as z
+    pos = edges._pos[:, :2]
+    if margin == 0:
+        # (as long as the edge is wide)
+        np.testing.assert_allclose(pos, [[10, point - 1], [10, point + 1]])
+    else:
+        np.testing.assert_allclose(pos, [[10, piece[0]], [10, piece[1]]])
+    assert (edges._color[:, 3].min() < 1) == (margin > 0)

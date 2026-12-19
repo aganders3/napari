@@ -183,7 +183,15 @@ class VispyShapesLayer(VispyBaseLayer):
                 continue
             indices.append(i)
             paths[i] = path
-        stacks, lines = _group_by_plane(data_view, indices, paths)
+        # (the plane of each shape: cached with its outline)
+        keys = {}
+        for i in indices:
+            cache = shapes[i].__dict__.setdefault('_outlines', {})
+            ck = ('plane', dims3)
+            if ck not in cache:
+                cache[ck] = _plane_key(paths[i])
+            keys[i] = cache[ck]
+        stacks, lines = _group_by_plane(data_view, indices, paths, keys)
         planes = [
             (key, *self._plane_data(key, ks, offsets, paths))
             for key, (ks, offsets) in stacks.items()
@@ -197,11 +205,21 @@ class VispyShapesLayer(VispyBaseLayer):
             flat_view=True,
         )
         bricks.set_planes(planes)
-        # (shapes not in a plane: as before, the ones in the slice)
-        displayed = data_view._displayed
-        self._set_edge_data(
-            [i for i in lines if len(displayed) and displayed[i]]
+        # (shapes not in a plane: their edges, cut to the slab)
+        lines = [i for i in lines if shapes[i].edge_width > 0]
+        owner, xyz, connect = _clip_to_slab(
+            [paths[i] for i in lines],
+            [shapes[i]._edge_closed for i in lines],
+            [shapes[i].edge_width for i in lines],
+            low[d],
+            high[d],
         )
+        mid = 0.5 * (low[d] + high[d])
+        half = 0.5 * (high[d] - low[d])
+        fade = 0.0 if thin[d] else _SLAB_FADE
+        alpha = 1.0 - fade * np.abs(xyz[:, 2] - mid) / half
+        lines = np.asarray(lines, dtype=int)
+        self._set_edge_data(lines, (lines[owner], xyz[:, :2], alpha, connect))
 
     def _plane_data(self, key, indices, offsets=None, paths3=None):
         """The matrix (planes -> visual) and data of the shapes in a stack of
@@ -244,24 +262,34 @@ class VispyShapesLayer(VispyBaseLayer):
         }
         return matrix, data
 
-    def _set_edge_data(self, indices) -> None:
-        """Draw the edges of the shapes that are not in a plane as lines."""
+    def _set_edge_data(self, indices, cut=None) -> None:
+        """Draw the edges of the shapes that are not in a plane as lines
+        (cut: their pieces, as (shape of each point, displayed (x, y), alpha,
+        connect (to the next point)); default: the displayed outlines,
+        opaque)."""
         data_view = self.layer._data_view
-        indices = [i for i in indices if data_view.shapes[i].edge_width > 0]
-        if not indices:
+        shapes = data_view.shapes
+        if cut is None:
+            indices = [i for i in indices if shapes[i].edge_width > 0]
+            if indices:
+                paths = data_view.outlines(indices)
+                lengths = [len(path) for path in paths]
+                owner = np.repeat(indices, lengths)
+                pos = np.concatenate(paths)[:, ::-1]
+                # (each point to the next, except at the end of each path)
+                connect = np.ones(len(pos), dtype=bool)
+                connect[np.cumsum(lengths) - 1] = False
+        else:
+            owner, pos, alpha, connect = cut
+        if not len(indices) or not len(owner):
             self._edge_widths = None
             self.node.shape_edges.visible = False
             return
-        paths = data_view.outlines(indices)
-        lengths = np.array([len(path) for path in paths])
-        pos = np.concatenate(paths)[:, ::-1]
-        # connect each point to the next, except at the end of each path
-        connect = np.ones(len(pos), dtype=bool)
-        connect[np.cumsum(lengths) - 1] = False
-        color = np.repeat(data_view.edge_color[indices], lengths, axis=0)
-        self._edge_widths = np.repeat(
-            [data_view.shapes[i].edge_width for i in indices], lengths
-        ).astype(np.float32)
+        color = data_view.edge_color[owner]
+        if cut is not None:
+            color[:, 3] *= alpha
+        widths = np.array([s.edge_width for s in shapes], dtype=np.float32)
+        self._edge_widths = widths[owner]
         self.node.shape_edges.set_data(
             pos=pos, color=color, connect=connect, width=self._edge_widths
         )
@@ -438,10 +466,103 @@ def _plane_matrix(key) -> np.ndarray:
     return m
 
 
-def _group_by_plane(data_view, indices, paths3=None):
+def _clip_to_slab(paths, closed, widths, lo, hi):
+    """The pieces of outlines (x, y, z) in lo <= z <= hi: the outline of each
+    point, the points (M, 3), and whether each is connected to the next.
+    Pieces shorter than the width in (x, y) (crossing the slab nearly
+    edge-on) are stretched to it, so that they show as dots."""
+    if not paths:
+        return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, bool)
+    paths = [
+        np.concatenate([p, p[:1]]) if c and len(p) > 2 else p
+        for p, c in zip(paths, closed, strict=True)
+    ]
+    lengths = np.array([len(p) - 1 for p in paths])
+    seg = np.repeat(np.arange(len(paths)), lengths)
+    pts = np.concatenate(paths).astype(float)
+    # (the segments: from each point to the next, but not across paths)
+    last = np.cumsum(lengths + 1) - 1
+    first = np.delete(np.arange(len(pts) - 1), last[:-1])
+    a, b = pts[first], pts[first + 1]
+    dz = b[:, 2] - a[:, 2]
+    flat = dz == 0
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ta = (lo - a[:, 2]) / dz
+        tb = (hi - a[:, 2]) / dz
+    inside = (lo <= a[:, 2]) & (a[:, 2] <= hi)
+    t0 = np.where(flat, np.where(inside, 0.0, 1.0), np.minimum(ta, tb))
+    t1 = np.where(flat, np.where(inside, 1.0, 0.0), np.maximum(ta, tb))
+    t0, t1 = np.maximum(t0, 0.0), np.minimum(t1, 1.0)
+    keep = np.flatnonzero(t0 <= t1)
+    if not len(keep):
+        return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, bool)
+    a, b, t0, t1, seg = a[keep], b[keep], t0[keep], t1[keep], seg[keep]
+    p = a + t0[:, None] * (b - a)
+    q = a + t1[:, None] * (b - a)
+    # (a segment continues the piece of the previous one if it is the next
+    # one, of the same outline, and they meet in the slab)
+    cont = np.zeros(len(keep), dtype=bool)
+    cont[1:] = (
+        (np.diff(keep) == 1)
+        & (seg[1:] == seg[:-1])
+        & (t1[:-1] == 1.0)
+        & (t0[1:] == 0.0)
+    )
+    ends = np.ones(len(keep), dtype=bool)
+    ends[:-1] = ~cont[1:]
+    # pieces of one segment shorter than the width: dots
+    ab = q[:, :2] - p[:, :2]
+    length = np.hypot(ab[:, 0], ab[:, 1])
+    width = np.asarray(widths, dtype=float)[seg]
+    dot = ~cont & ends & (length < width)
+    if dot.any():
+        d = np.where(
+            length[dot, None] > 0,
+            ab[dot] / np.maximum(length[dot, None], 1e-300),
+            [1.0, 0.0],
+        )
+        c = 0.5 * (p[dot] + q[dot])
+        h = 0.5 * width[dot, None] * d
+        p[dot] = np.column_stack([c[:, :2] - h, c[:, 2]])
+        q[dot] = np.column_stack([c[:, :2] + h, c[:, 2]])
+    # the points: the start of each piece, then the end of each segment
+    starts = np.flatnonzero(~cont)
+    at = np.arange(len(keep)) + np.cumsum(~cont)
+    out = np.empty((len(keep) + len(starts), 3))
+    out[at] = q
+    out[at[starts] - 1] = p[starts]
+    owner = np.empty(len(out), dtype=int)
+    owner[at] = seg
+    owner[at[starts] - 1] = seg[starts]
+    connect = np.ones(len(out), dtype=bool)
+    connect[at[ends]] = False
+    return owner, out, connect
+
+
+def _plane_key(path):
+    """The plane of an outline (x, y, z), as (orientation, offset) (see
+    _group_by_plane), or None if it is not in one."""
+    path = np.asarray(path, dtype=float)
+    flat = np.flatnonzero(np.ptp(path, axis=0) == 0)
+    if len(flat) == 1 or (len(flat) > 1 and len(path) > 1):
+        a = int(flat[-1] if len(flat) == 1 else flat[0])
+        return (a, float(path[0, a]))
+    plane = path_plane(path)
+    if plane is None:
+        return None
+    point, normal = plane
+    # one orientation for the normals of a plane
+    k = np.argmax(np.abs(normal))
+    normal = normal * np.sign(normal[k])
+    normal = tuple(np.round(normal, 6))
+    return (normal, round(float(np.dot(point, normal)), 6))
+
+
+def _group_by_plane(data_view, indices, paths3=None, keys=None):
     """Group the (3D displayed) shapes by the orientation of their plane:
     stacks of parallel planes (drawn together). paths3: their outlines (x, y,
-    z), by index (default: the displayed ones).
+    z), by index (default: the displayed ones); keys: their planes (as from
+    _plane_key), by index (default: computed).
 
     Returns {orientation: (shape indices (in z order), offset of the plane of
     each)} (an axis or a normal and offsets as in _plane_matrix) and the
@@ -450,28 +571,17 @@ def _group_by_plane(data_view, indices, paths3=None):
     stacks: dict = {}
     lines = []
     for i in indices:
-        # (x, y, z)
-        path = np.asarray(
-            data_view.shapes[i]._edge_path[:, ::-1]
-            if paths3 is None
-            else paths3[i],
-            dtype=float,
-        )
-        flat = np.flatnonzero(np.ptp(path, axis=0) == 0)
-        if len(flat) == 1 or (len(flat) > 1 and len(path) > 1):
-            a = int(flat[-1] if len(flat) == 1 else flat[0])
-            key = (a, float(path[0, a]))
+        if keys is not None:
+            key = keys[i]
         else:
-            plane = path_plane(path)
-            if plane is None:
-                lines.append(i)
-                continue
-            point, normal = plane
-            # one orientation for the normals of a plane
-            k = np.argmax(np.abs(normal))
-            normal = normal * np.sign(normal[k])
-            normal = tuple(np.round(normal, 6))
-            key = (normal, round(float(np.dot(point, normal)), 6))
+            key = _plane_key(
+                data_view.shapes[i]._edge_path[:, ::-1]
+                if paths3 is None
+                else paths3[i]
+            )
+        if key is None:
+            lines.append(i)
+            continue
         ks, offsets = stacks.setdefault(key[0], ([], []))
         ks.append(i)
         offsets.append(key[1])

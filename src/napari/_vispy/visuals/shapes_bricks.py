@@ -657,6 +657,48 @@ def _stack(sh):
     return k, sh['o'][:, k]
 
 
+def _inside(p, ps, a, b, es, closed):
+    """Whether each point p (in the plane of shape ps) is inside its shape
+    (even-odd: edges a -> b of shape es, sorted by shape; only closed shapes).
+
+    A horizontal ray from a point to +x crosses an edge only if the point
+    is level with it: each edge is tested against those points only (the
+    points sorted by shape, then y). The test itself is exact (the same as
+    in _FRAG)."""
+    inside = np.zeros(len(p), bool)
+    sel = np.flatnonzero(closed[ps])
+    if not len(sel) or not len(a):
+        return inside
+    # (sort keys: shape + y scaled to [0, 1), widened for rounding; the
+    # candidates are then tested exactly)
+    y0 = min(p[sel, 1].min(), a[:, 1].min(), b[:, 1].min())
+    span = max(p[sel, 1].max(), a[:, 1].max(), b[:, 1].max()) - y0 or 1.0
+    scale = 0.5 / span
+    pkey = 2.0 * ps[sel] + (p[sel, 1] - y0) * scale
+    order = np.argsort(pkey, kind='stable')
+    pkey, sel = pkey[order], sel[order]
+    ylo = np.minimum(a[:, 1], b[:, 1])
+    yhi = np.maximum(a[:, 1], b[:, 1])
+    eps = 1e-9
+    i0 = np.searchsorted(pkey, 2.0 * es + (ylo - y0) * scale - eps)
+    i1 = np.searchsorted(pkey, 2.0 * es + (yhi - y0) * scale + eps, 'right')
+    cnt = np.maximum(i1 - i0, 0)
+    if not cnt.sum():
+        return inside
+    edge = np.repeat(np.arange(len(a)), cnt)
+    pt = sel[
+        i0[edge] + np.arange(len(edge)) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    ]
+    ay, by_ = a[edge, 1], b[edge, 1]
+    px, py = p[pt, 0], p[pt, 1]
+    cross = (ay > py) != (by_ > py)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        x = a[edge, 0] + (py - ay) * (b[edge, 0] - a[edge, 0]) / (by_ - ay)
+    hit = cross & (x > px) & (ps[pt] == es[edge])
+    inside[:] = np.bincount(pt[hit], minlength=len(p)) & 1
+    return inside
+
+
 def build_bricks(shapes, grid, rect=None):
     """The lists of the bricks of rect.
 
@@ -764,27 +806,10 @@ def build_bricks(shapes, grid, rect=None):
     ref = np.column_stack(
         [(rel * ux[ent_local]).sum(1), (rel * uy[ent_local]).sum(1)]
     )
-    inside = np.zeros(len(keys), bool)
     fe = np.flatnonzero(kind > 0)
-    fa, fb = verts[fe], verts[nxt[fe]]
-    fs = sid[fe]
-    by_shape = np.argsort(ent_local, kind='stable')
-    bounds = np.searchsorted(ent_local[by_shape], np.arange(n_s + 1))
-    ebounds = np.searchsorted(fs, np.arange(n_s + 1))
-    for k in np.flatnonzero(closed):
-        sel = by_shape[bounds[k] : bounds[k + 1]]
-        if not len(sel):
-            continue
-        A, B = fa[ebounds[k] : ebounds[k + 1]], fb[ebounds[k] : ebounds[k + 1]]
-        p = ref[sel]
-        ay, by_ = A[None, :, 1], B[None, :, 1]
-        py = p[:, None, 1]
-        cross = (ay > py) != (by_ > py)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            x = A[None, :, 0] + (py - ay) * (B[None, :, 0] - A[None, :, 0]) / (
-                by_ - ay
-            )
-        inside[sel] = ((cross & (x > p[:, None, 0])).sum(1) & 1).astype(bool)
+    inside = _inside(
+        ref, ent_local, verts[fe], verts[nxt[fe]], sid[fe], closed
+    )
     keep = inside | (cnt > 0)
     ent_brick, ent_local = ent_brick[keep], ent_local[keep]
     pos, cnt, ref, inside = pos[keep], cnt[keep], ref[keep], inside[keep]

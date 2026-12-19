@@ -206,3 +206,38 @@ def test_2d_view_cuts_paths_not_in_a_plane(point, margin, piece):
     else:
         np.testing.assert_allclose(pos, [[10, piece[0]], [10, piece[1]]])
     assert (edges._color[:, 3].min() < 1) == (margin > 0)
+
+
+def test_inside_matches_testing_every_edge():
+    """(the even-odd test of the reference points, with each edge tested
+    only against the points level with it)"""
+    rng = np.random.default_rng(1)
+    n_s = 30
+    paths = [
+        np.round(rng.uniform(0, 20, (int(rng.integers(3, 40)), 2)))
+        for _ in range(n_s)
+    ]
+    closed = rng.random(n_s) > 0.2
+    lengths = np.array([len(q) for q in paths])
+    verts = np.concatenate(paths)
+    first = np.cumsum(lengths) - lengths
+    nxt = np.arange(1, len(verts) + 1)
+    nxt[first + lengths - 1] = first
+    es = np.repeat(np.arange(n_s), lengths)
+    a, b = verts, verts[nxt]
+    # (points on the same grid as the vertices: many level with them)
+    ps = rng.integers(0, n_s, 2000)
+    p = np.round(rng.uniform(-2, 22, (2000, 2)) * 2) / 2
+    expected = np.zeros(len(p), bool)
+    for i in range(len(p)):
+        if not closed[ps[i]]:
+            continue
+        m = es == ps[i]
+        ay, by_ = a[m, 1], b[m, 1]
+        cross = (ay > p[i, 1]) != (by_ > p[i, 1])
+        with np.errstate(divide='ignore', invalid='ignore'):
+            x = a[m, 0] + (p[i, 1] - ay) * (b[m, 0] - a[m, 0]) / (by_ - ay)
+        expected[i] = bool((cross & (x > p[i, 0])).sum() & 1)
+    np.testing.assert_array_equal(
+        sb._inside(p, ps, a, b, es, closed), expected
+    )

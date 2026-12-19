@@ -156,6 +156,63 @@ def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
         assert _lists(v) == _lists(_rebuilt(v, planes())), it
 
 
+def test_dragged_shapes_are_drawn_offset_until_they_settle():
+    rng = np.random.default_rng(2)
+    t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
+    big = np.c_[50 + 30 * np.cos(t), 50 + 30 * np.sin(t)]
+    paths = [big] + [
+        np.array([[0.0, 0], [8, 0], [8, 8]]) + rng.uniform(10, 80, 2)
+        for _ in range(5)
+    ]
+
+    def planes():
+        k = len(paths)
+        return [
+            (
+                None,
+                np.eye(4),
+                {
+                    'paths': list(paths),
+                    'closed': np.ones(k, bool),
+                    'fill_color': np.tile([1, 0, 0, 0.5], (k, 1)),
+                    'edge_color': np.ones((k, 4)),
+                    'edge_width': np.full(k, 1.0),
+                    'sources': list(paths),
+                },
+            )
+        ]
+
+    v = sb.ShapesBricksVisual()
+    v.set_slab(None, flat_view=True)
+    v.set_planes(planes())
+    built = _lists(v)
+    for i in range(1, 4):
+        paths[0] = paths[0] + [0.5, -0.25]
+        v.set_planes(planes())
+        assert v.last_edit[0] == 'move'
+        # (the bricks stay; the shape is flagged and offset)
+        assert _lists(v) == built
+        assert v._d[0, 0] == 1.0
+        np.testing.assert_allclose(
+            v.shared_program['u_move'], [0.5 * i, -0.25 * i, 0, 1]
+        )
+    v._settle()
+    assert v._move is None
+    assert v._d[0, 0] == 0.0
+    assert v.shared_program['u_move'][3] == 0.0
+    assert _lists(v) == _lists(_rebuilt(v, planes()))
+    # an edit that is not a translation ends a drag (rebuilt where dragged)
+    paths[0] = paths[0] + [1.0, 1.0]
+    v.set_planes(planes())
+    assert v.last_edit[0] == 'move'
+    paths[0] = paths[0].copy()
+    paths[0][0] += [2.0, 0.0]
+    v.set_planes(planes())
+    assert v.last_edit[0] != 'move'
+    assert v._move is None
+    assert _lists(v) == _lists(_rebuilt(v, planes()))
+
+
 @pytest.mark.parametrize(
     ('renderer', 'ndisplay', 'bricks'),
     [('bricks', 3, 1), ('bricks', 2, 1), ('mesh', 3, 0), ('mesh', 2, 0)],

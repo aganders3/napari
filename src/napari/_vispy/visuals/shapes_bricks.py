@@ -189,10 +189,14 @@ uniform vec4 u_stack;
 uniform float u_hw_max;
 // the depth of all the fragments (framebuffer z; > 1.5: of their hits)
 uniform float u_flat_depth;
+// shapes being dragged (if u_move.w > 0.5; flagged in their first texel):
+// drawn translated by u_move.xyz, from the bricks they were built in (a
+// grid one brick deep, seen along it: one brick per pixel)
+uniform vec4 u_move;
 
 const int MAX_K = %(max_k)d;
 
-// u_data: shapes (5 texels: -, half width; x axis, closed; y axis, -;
+// u_data: shapes (5 texels: moving, -, -, half width; x axis, closed; y axis, -;
 // fill; edge), segments (ax, ay, bx, by, in the shape's plane, from the
 // entry's reference point), entries (2 texels: +-(shape + 1) (negative: the
 // reference point is inside), first segment, segments; the reference point
@@ -308,7 +312,7 @@ void main() {
             cblk = blk;
             coarse_n = fetch_block((blk.z * u_nc.y + blk.y) * u_nc.x + blk.x);
         }
-        if (coarse_n < 0.5) {
+        if (coarse_n < 0.5 && u_move.w < 0.5) {
             vec3 b_lo = blk * 4.0;
             vec3 b_hi = b_lo + 4.0;
             vec3 face = mix(b_lo, b_hi, max(st, 0.0));
@@ -343,170 +347,188 @@ void main() {
             float gap = max(bk.z - max(za, zb), min(za, zb) - bk.w);
             if (gap > u_hw_max + 1.5 * px_at(t_out)) cnt = 0.0;
         }
-        for (int e = 0; e < 65536; e++) {
-            if (float(e) >= cnt) break;
-            float ei = bk.x + 2.0 * float(e);
-            vec4 ent = fetch(ei);
-            vec3 R = bc + fetch(ei + 1.0).xyz;
-            float shape = floor(abs(ent.x) + 0.5) - 1.0;
-            float sh = 5.0 * shape;
-            vec4 s0 = fetch(sh);
-            vec4 s1 = fetch(sh + 1.0);
-            vec4 s2 = fetch(sh + 2.0);
-            vec3 UX = s1.xyz;
-            vec3 UY = s2.xyz;
-            vec3 N = cross(UX, UY);
-            float hw0 = s0.w;
-            float dn = dot(N, rd);
-            float tp = abs(dn) > 1e-9 ? dot(N, R - ro) / dn : 1e30;
-            // the fill point: the plane hit, or (a slab) the point of the
-            // ray in the slab nearest to the plane
-            float tq = tp;
-            if (slab) {
-                tq = abs(dn) > 1e-6 ? clamp(tp, ts0, ts1) : 0.5 * (ts0 + ts1);
+        // pass 0: the shapes being dragged, from the brick under the pixel
+        // less their offset; pass 1: the others, from this brick
+        for (int pass = 0; pass < 2; pass++) {
+            vec4 pbk = bk;
+            vec3 pbc = bc;
+            vec3 rro = ro;
+            float pcnt = cnt;
+            if (pass == 0) {
+                if (u_move.w < 0.5 || it > 0) continue;
+                vec3 c2 = floor(o + 0.5 * (t_in + t_out) * d - u_move.xyz / u_b);
+                if (any(lessThan(c2, vec3(0.0))) || any(greaterThanEqual(c2, u_n))) continue;
+                pbk = fetch_brick((c2.z * u_n.y + c2.y) * u_n.x + c2.x);
+                pbc = (c2 + 0.5 - u_ca - u_fa) * u_b;
+                rro = ro - u_move.xyz;
+                pcnt = floor(pbk.y + 0.5);
             }
-            bool home = tq >= t_in && tq < t_out;
-            if (!home) {
-                // the ray in the brick, all on one side of the plane, too
-                // far for a stroke
-                float s_in = dot(N, ro + t_in * rd - R);
-                float s_out = dot(N, ro + t_out * rd - R);
-                float px_far = px_at(t_out);
-                if (s_in * s_out > 0.0
-                    && min(abs(s_in), abs(s_out)) > hw0 + px_far) continue;
-            }
-            vec4 fill = fetch(sh + 3.0);
-            vec4 edge = fetch(sh + 4.0);
-            fill.a *= u_opacity;
-            edge.a *= u_opacity;
-            bool do_fill = home && s1.w > 0.5 && fill.a > 0.0;
-            bool do_stroke = hw0 > 0.0 && edge.a > 0.0;
-            if (!do_fill && !do_stroke) continue;
-            float pxs = px_at(home ? tq : 0.5 * (t_in + t_out));
-            // (off the plane, in a slab: covered by the distance to it, on
-            // the screen; edge-on cuts at least a pixel wide)
-            float cover = 1.0;
-            if (do_fill && tq != tp) {
-                float sd = abs(dot(N, ro + tq * rd - R));
-                float sn = sqrt(max(1.0 - dn * dn, 1e-12));
-                cover = clamp(1.5 - sd / (sn * pxs), 0.0, 1.0);
-                do_fill = cover > 0.0;
-                if (!do_fill && !do_stroke) continue;
-            }
-            vec3 rel = ro - R;
-            vec3 rop = vec3(dot(rel, UX), dot(rel, UY), dot(rel, N));
-            vec3 rdp = vec3(dot(rd, UX), dot(rd, UY), dn);
-            vec2 p = rop.xy + tq * rdp.xy;
-            // (the reference point is the origin of the segments)
-            vec2 ref = vec2(0.0);
-            // the plane along the slab axis (strokes are cut to the slab)
-            float sR = dot(u_slab.xyz, R);
-            float aux = dot(u_slab.xyz, UX);
-            float auy = dot(u_slab.xyz, UY);
-            bool inside = ent.x < 0.0;
-            float d2p = 1e30;
-            float dray = 1e30;
-            float tray = 0.0;
-            float seg0 = floor(ent.y + 0.5);
-            float n_seg = floor(ent.z + 0.5);
-            for (int k = 0; k < 1048576; k++) {
-                if (float(k) >= n_seg) break;
-                vec4 ab = fetch(seg0 + float(k));
-                vec2 a = ab.xy;
-                vec2 b = ab.zw;
-                vec2 ev = b - a;
-                float ee = max(dot(ev, ev), 1e-30);
-                if (do_fill) {
-                    if (((orient(a, b, ref) > 0.0) != (orient(a, b, p) > 0.0))
-                        && ((orient(ref, p, a) > 0.0)
-                            != (orient(ref, p, b) > 0.0))) {
-                        inside = !inside;
-                    }
-                    vec2 pa = p - a;
-                    vec2 dv = pa - clamp(dot(pa, ev) / ee, 0.0, 1.0) * ev;
-                    d2p = min(d2p, dot(dv, dv));
+            for (int e = 0; e < 65536; e++) {
+                if (float(e) >= pcnt) break;
+                float ei = pbk.x + 2.0 * float(e);
+                vec4 ent = fetch(ei);
+                vec3 R = pbc + fetch(ei + 1.0).xyz;
+                float shape = floor(abs(ent.x) + 0.5) - 1.0;
+                float sh = 5.0 * shape;
+                vec4 s0 = fetch(sh);
+                if ((pass == 0) != (s0.x > 0.5)) continue;
+                vec4 s1 = fetch(sh + 1.0);
+                vec4 s2 = fetch(sh + 2.0);
+                vec3 UX = s1.xyz;
+                vec3 UY = s2.xyz;
+                vec3 N = cross(UX, UY);
+                float hw0 = s0.w;
+                float dn = dot(N, rd);
+                float tp = abs(dn) > 1e-9 ? dot(N, R - rro) / dn : 1e30;
+                // the fill point: the plane hit, or (a slab) the point of the
+                // ray in the slab nearest to the plane
+                float tq = tp;
+                if (slab) {
+                    tq = abs(dn) > 1e-6 ? clamp(tp, ts0, ts1) : 0.5 * (ts0 + ts1);
                 }
-                if (do_stroke) {
-                    float q_lo = 0.0;
-                    float q_hi = 1.0;
-                    if (slab) {
-                        float da = sR + a.x * aux + a.y * auy;
-                        float de = ev.x * aux + ev.y * auy;
-                        if (abs(de) > 1e-12) {
-                            float qa = (u_slab_range.x - da) / de;
-                            float qb = (u_slab_range.y - da) / de;
-                            q_lo = max(q_lo, min(qa, qb));
-                            q_hi = min(q_hi, max(qa, qb));
-                        } else if (da < u_slab_range.x || da > u_slab_range.y) {
-                            q_hi = -1.0;
+                bool home = tq >= t_in && tq < t_out;
+                if (!home) {
+                    // the ray in the brick, all on one side of the plane, too
+                    // far for a stroke
+                    float s_in = dot(N, rro + t_in * rd - R);
+                    float s_out = dot(N, rro + t_out * rd - R);
+                    float px_far = px_at(t_out);
+                    if (s_in * s_out > 0.0
+                        && min(abs(s_in), abs(s_out)) > hw0 + px_far) continue;
+                }
+                vec4 fill = fetch(sh + 3.0);
+                vec4 edge = fetch(sh + 4.0);
+                fill.a *= u_opacity;
+                edge.a *= u_opacity;
+                bool do_fill = home && s1.w > 0.5 && fill.a > 0.0;
+                bool do_stroke = hw0 > 0.0 && edge.a > 0.0;
+                if (!do_fill && !do_stroke) continue;
+                float pxs = px_at(home ? tq : 0.5 * (t_in + t_out));
+                // (off the plane, in a slab: covered by the distance to it, on
+                // the screen; edge-on cuts at least a pixel wide)
+                float cover = 1.0;
+                if (do_fill && tq != tp) {
+                    float sd = abs(dot(N, rro + tq * rd - R));
+                    float sn = sqrt(max(1.0 - dn * dn, 1e-12));
+                    cover = clamp(1.5 - sd / (sn * pxs), 0.0, 1.0);
+                    do_fill = cover > 0.0;
+                    if (!do_fill && !do_stroke) continue;
+                }
+                vec3 rel = rro - R;
+                vec3 rop = vec3(dot(rel, UX), dot(rel, UY), dot(rel, N));
+                vec3 rdp = vec3(dot(rd, UX), dot(rd, UY), dn);
+                vec2 p = rop.xy + tq * rdp.xy;
+                // (the reference point is the origin of the segments)
+                vec2 ref = vec2(0.0);
+                // the plane along the slab axis (strokes are cut to the slab)
+                float sR = dot(u_slab.xyz, R);
+                float aux = dot(u_slab.xyz, UX);
+                float auy = dot(u_slab.xyz, UY);
+                bool inside = ent.x < 0.0;
+                float d2p = 1e30;
+                float dray = 1e30;
+                float tray = 0.0;
+                float seg0 = floor(ent.y + 0.5);
+                float n_seg = floor(ent.z + 0.5);
+                for (int k = 0; k < 1048576; k++) {
+                    if (float(k) >= n_seg) break;
+                    vec4 ab = fetch(seg0 + float(k));
+                    vec2 a = ab.xy;
+                    vec2 b = ab.zw;
+                    vec2 ev = b - a;
+                    float ee = max(dot(ev, ev), 1e-30);
+                    if (do_fill) {
+                        if (((orient(a, b, ref) > 0.0) != (orient(a, b, p) > 0.0))
+                            && ((orient(ref, p, a) > 0.0)
+                                != (orient(ref, p, b) > 0.0))) {
+                            inside = !inside;
+                        }
+                        vec2 pa = p - a;
+                        vec2 dv = pa - clamp(dot(pa, ev) / ee, 0.0, 1.0) * ev;
+                        d2p = min(d2p, dot(dv, dv));
+                    }
+                    if (do_stroke) {
+                        float q_lo = 0.0;
+                        float q_hi = 1.0;
+                        if (slab) {
+                            float da = sR + a.x * aux + a.y * auy;
+                            float de = ev.x * aux + ev.y * auy;
+                            if (abs(de) > 1e-12) {
+                                float qa = (u_slab_range.x - da) / de;
+                                float qb = (u_slab_range.y - da) / de;
+                                q_lo = max(q_lo, min(qa, qb));
+                                q_hi = min(q_hi, max(qa, qb));
+                            } else if (da < u_slab_range.x || da > u_slab_range.y) {
+                                q_hi = -1.0;
+                            }
+                        }
+                        if (q_lo > q_hi) continue;
+                        vec3 A = vec3(a, 0.0);
+                        vec3 E = vec3(ev, 0.0);
+                        vec3 w0 = rop - A;
+                        float re = dot(rdp, E);
+                        float den = ee - re * re;
+                        float sq = den > 1e-9 * ee
+                            ? clamp((dot(E, w0) - re * dot(rdp, w0)) / den, q_lo, q_hi)
+                            : q_lo;
+                        vec3 q = A + sq * E;
+                        float t = dot(q - rop, rdp);
+                        float dist = length(rop + t * rdp - q);
+                        // a point of the stroke at the plane: the brick of the
+                        // plane hit (with the fill); else the brick of t
+                        // (within the margin: that brick lists this edge)
+                        bool at_plane = abs(t - tq) <= u_margin;
+                        t = clamp(t, t0, t1);
+                        bool mine = at_plane ? home : (t >= t_in && t < t_out);
+                        if (mine && dist < dray) {
+                            dray = dist;
+                            tray = t;
                         }
                     }
-                    if (q_lo > q_hi) continue;
-                    vec3 A = vec3(a, 0.0);
-                    vec3 E = vec3(ev, 0.0);
-                    vec3 w0 = rop - A;
-                    float re = dot(rdp, E);
-                    float den = ee - re * re;
-                    float sq = den > 1e-9 * ee
-                        ? clamp((dot(E, w0) - re * dot(rdp, w0)) / den, q_lo, q_hi)
-                        : q_lo;
-                    vec3 q = A + sq * E;
-                    float t = dot(q - rop, rdp);
-                    float dist = length(rop + t * rdp - q);
-                    // a point of the stroke at the plane: the brick of the
-                    // plane hit (with the fill); else the brick of t
-                    // (within the margin: that brick lists this edge)
-                    bool at_plane = abs(t - tq) <= u_margin;
-                    t = clamp(t, t0, t1);
-                    bool mine = at_plane ? home : (t >= t_in && t < t_out);
-                    if (mine && dist < dray) {
-                        dray = dist;
-                        tray = t;
-                    }
                 }
-            }
-            float fill_a = 0.0;
-            if (do_fill) {
-                float dd = sqrt(d2p);
-                fill_a = fill.a * cover
-                    * clamp(0.5 - (inside ? -dd : dd) / pxs, 0.0, 1.0);
-            }
-            float edge_a = 0.0;
-            if (do_stroke) {
-                float pe = px_at(tray);
-                float hwe = max(hw0, 0.5 * pe);
-                edge_a = edge.a * min(hw0 / hwe, 1.0)
-                    * clamp(0.5 - (dray - hwe) / pe, 0.0, 1.0);
-            }
-            float a = edge_a + (1.0 - edge_a) * fill_a;
-            if (a <= 0.0) continue;
-            vec3 rgb = edge_a * edge.rgb + (1.0 - edge_a) * fill_a * fill.rgb;
-            float tt = fill_a > 0.0 ? tq : tray;
-            if (slab && u_fade > 0.0) {
-                float sd = abs(dot(u_slab.xyz, ro + tt * rd) - s_mid);
-                float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
-                a *= f;
-                rgb *= f;
-            }
-            // insert by depth (ties: the shape on top first)
-            int j = nk;
-            for (int jj = 0; jj < MAX_K; jj++) {
-                if (j <= 0) break;
-                if (!(tk[j - 1] > tt || (tk[j - 1] == tt && sk[j - 1] < shape)))
-                    break;
-                col[j] = col[j - 1];
-                tk[j] = tk[j - 1];
-                sk[j] = sk[j - 1];
-                j--;
-            }
-            col[j] = vec4(rgb, a);
-            tk[j] = tt;
-            sk[j] = shape;
-            nk++;
-            if (nk > MAX_K) {
-                // full: the farthest two as one (the last under the other)
-                col[MAX_K - 1] += (1.0 - col[MAX_K - 1].a) * col[MAX_K];
-                nk = MAX_K;
+                float fill_a = 0.0;
+                if (do_fill) {
+                    float dd = sqrt(d2p);
+                    fill_a = fill.a * cover
+                        * clamp(0.5 - (inside ? -dd : dd) / pxs, 0.0, 1.0);
+                }
+                float edge_a = 0.0;
+                if (do_stroke) {
+                    float pe = px_at(tray);
+                    float hwe = max(hw0, 0.5 * pe);
+                    edge_a = edge.a * min(hw0 / hwe, 1.0)
+                        * clamp(0.5 - (dray - hwe) / pe, 0.0, 1.0);
+                }
+                float a = edge_a + (1.0 - edge_a) * fill_a;
+                if (a <= 0.0) continue;
+                vec3 rgb = edge_a * edge.rgb + (1.0 - edge_a) * fill_a * fill.rgb;
+                float tt = fill_a > 0.0 ? tq : tray;
+                if (slab && u_fade > 0.0) {
+                    float sd = abs(dot(u_slab.xyz, rro + tt * rd) - s_mid);
+                    float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
+                    a *= f;
+                    rgb *= f;
+                }
+                // insert by depth (ties: the shape on top first)
+                int j = nk;
+                for (int jj = 0; jj < MAX_K; jj++) {
+                    if (j <= 0) break;
+                    if (!(tk[j - 1] > tt || (tk[j - 1] == tt && sk[j - 1] < shape)))
+                        break;
+                    col[j] = col[j - 1];
+                    tk[j] = tk[j - 1];
+                    sk[j] = sk[j - 1];
+                    j--;
+                }
+                col[j] = vec4(rgb, a);
+                tk[j] = tt;
+                sk[j] = shape;
+                nk++;
+                if (nk > MAX_K) {
+                    // full: the farthest two as one (the last under the other)
+                    col[MAX_K - 1] += (1.0 - col[MAX_K - 1].a) * col[MAX_K];
+                    nk = MAX_K;
+                }
             }
         }
 
@@ -944,6 +966,9 @@ class ShapesBricksVisual(Visual):
         p['u_fade'] = 0.0
         p['u_stack'] = (0.0, 0.0, 0.0, 0.0)
         p['u_hw_max'] = 0.0
+        p['u_move'] = (0.0, 0.0, 0.0, 0.0)
+        self._move = None  # (shapes dragged, the latest shapes)
+        self._settle_timer = None
         self.freeze()
 
     # --- data
@@ -974,6 +999,10 @@ class ShapesBricksVisual(Visual):
         arrays the paths come from). Edits of a few shapes (by their
         sources) rebuild only the bricks around them."""
         sh = _gather(planes)
+        if self._try_move(sh):
+            self.update()
+            return
+        self._end_move()
         if sh is None:
             self._n = 0
             self._sh = None
@@ -984,6 +1013,93 @@ class ShapesBricksVisual(Visual):
             self._tex = self._tex_bricks = self._tex_coarse = None
             self.update()
             return
+        if not self._try_incremental(sh):
+            self._full(sh)
+        self.update()
+
+    # --- drags: shapes translated in their plane are drawn from the bricks
+    # they were built in, offset (in a grid one brick deep seen along it),
+    # until they stop moving
+
+    def _try_move(self, sh):
+        old, grid = self._sh, self._grid
+        if sh is None or old is None or grid is None or not self._flat_view:
+            return False
+        if grid['stack'] != 2 or grid['n'][2] != 1:
+            return False
+        n = len(old['paths'])
+        if len(sh['paths']) != n:
+            return False
+        if not all(
+            np.array_equal(sh[k], old[k])
+            for k in ('closed', 'hw', 'o', 'ux', 'uy', 'fill', 'edge')
+        ):
+            return False
+        ids = [
+            k for k in range(n) if sh['sources'][k] is not old['sources'][k]
+        ]
+        if not ids:
+            return False
+        # (float32 data: translations are exact to about 1e-7 of the
+        # coordinates; the shapes are rebuilt exactly when they settle)
+        tol = 1e-5 * float(np.max(grid['n'] * grid['b']))
+        d = None
+        for k in ids:
+            a, b = old['paths'][k], sh['paths'][k]
+            if len(a) != len(b) or not len(a):
+                return False
+            dk = b[0] - a[0]
+            if d is None:
+                d = dk
+            if np.abs(dk - d).max() > tol or np.abs(b - a - d).max() > tol:
+                return False
+        d3 = d[0] * sh['ux'][ids[0]] + d[1] * sh['uy'][ids[0]]
+        # (staying in the grid)
+        box = old['aabb'][ids]
+        r = (sh['hw'][ids] + grid['margin'])[:, None]
+        g0 = grid['g0']
+        g1 = g0 + grid['n'] * grid['b']
+        if np.any(box[:, :3] + d3 - r < g0) or np.any(
+            box[:, 3:] + d3 + r > g1
+        ):
+            return False
+        if self._move is not None and self._move['ids'] != ids:
+            self._flag(self._move['ids'], 0.0)
+        self._flag(ids, 1.0)
+        self.shared_program['u_move'] = (*d3, 1.0)
+        self._move = {'ids': ids, 'latest': sh}
+        if self._settle_timer is None:
+            from vispy import app
+
+            self._settle_timer = app.Timer(
+                interval=0.3, connect=self._settle, iterations=1
+            )
+        self._settle_timer.stop()
+        self._settle_timer.start()
+        self.last_edit = ('move', 0)
+        return True
+
+    def _flag(self, ids, value):
+        """Flag shapes ids as moving (1) or not (0)."""
+        tab = self._d[: 5 * self._cap].reshape(self._cap, 5, 4)
+        tab[ids, 0, 0] = value
+        self._upload(5 * min(ids), 5 * max(ids) + 5)
+
+    def _end_move(self):
+        if self._move is None:
+            return
+        if self._settle_timer is not None:
+            self._settle_timer.stop()
+        self._flag(self._move['ids'], 0.0)
+        self.shared_program['u_move'] = (0.0, 0.0, 0.0, 0.0)
+        self._move = None
+
+    def _settle(self, event=None):
+        """Build the bricks of the shapes where they were dragged to."""
+        if self._move is None:
+            return
+        sh = self._move['latest']
+        self._end_move()
         if not self._try_incremental(sh):
             self._full(sh)
         self.update()
@@ -1246,6 +1362,8 @@ class ShapesBricksVisual(Visual):
         lo = np.floor((boxes[:, :3] - rr - g0) / b).astype(np.int64).min(0)
         hi = np.floor((boxes[:, 3:] + rr - g0) / b).astype(np.int64).max(0)
         lo, hi = np.maximum(lo, 0), np.minimum(hi, nb - 1)
+        if np.prod(hi - lo + 1) > 0.5 * np.prod(nb):
+            return False  # (most of the grid: as fast rebuilt, and compact)
         # the shapes within reach of those bricks
         wlo, whi = g0 + lo * b, g0 + (hi + 1) * b
         rs = (reach + half)[:, None]

@@ -430,6 +430,27 @@ void main() {
                 float tray = 0.0;
                 float seg0 = floor(ent.y + 0.5);
                 float n_seg = floor(ent.z + 0.5);
+                // the segments are sorted by distance from the reference
+                // point: past rq, none can change the result. The fill: a
+                // crossing of p -> ref, or within the antialiasing of p. The
+                // stroke: within reach of the ray's points it may take, in
+                // the plane (along [ta, tb]; at the ends of the ray, any)
+                float rq = do_fill ? length(p) + 0.5 * pxs : 0.0;
+                if (do_stroke) {
+                    float ta = home ? min(t_in, tq - u_margin) : t_in;
+                    float tb = home ? max(t_out, tq + u_margin) : t_out;
+                    float pe = max(px_at(max(ta, t0)), px_at(min(tb, t1)));
+                    float rs = max(length(rop.xy + ta * rdp.xy),
+                                   length(rop.xy + tb * rdp.xy));
+                    if (t_in <= t0 || t_out >= t1) {
+                        float g = length(u_n * u_b) + length(rop);
+                        rs = max(rs, length(rop.xy) + g * length(rdp.xy));
+                    }
+                    rq = max(rq, rs + max(hw0, 0.5 * pe) + pe);
+                }
+                // (float32 rounding of the order)
+                rq += 1e-5 * length(u_b);
+                float rq2 = rq * rq;
                 for (int k = 0; k < 1048576; k++) {
                     if (float(k) >= n_seg) break;
                     vec4 ab = fetch(seg0 + float(k));
@@ -437,6 +458,8 @@ void main() {
                     vec2 b = ab.zw;
                     vec2 ev = b - a;
                     float ee = max(dot(ev, ev), 1e-30);
+                    vec2 cn = a + clamp(-dot(a, ev) / ee, 0.0, 1.0) * ev;
+                    if (dot(cn, cn) > rq2) break;
                     if (do_fill) {
                         if (((orient(a, b, ref) > 0.0) != (orient(a, b, p) > 0.0))
                             && ((orient(ref, p, a) > 0.0)
@@ -590,6 +613,15 @@ def _seg_dist3(c, a, b):
     ee = np.maximum((e * e).sum(1), 1e-30)
     t = np.clip(((c - a) * e).sum(1) / ee, 0, 1)
     return np.linalg.norm(c - a - t[:, None] * e, axis=1)
+
+
+def _seg_dist0(segs):
+    """Distance from the origin to each segment (ax, ay, bx, by)."""
+    a = segs[:, :2].astype(np.float64)
+    e = segs[:, 2:] - a
+    ee = np.maximum((e * e).sum(1), 1e-30)
+    t = np.clip(-(a * e).sum(1) / ee, 0, 1)
+    return np.linalg.norm(a + t[:, None] * e, axis=1)
 
 
 def make_grid(
@@ -842,6 +874,11 @@ def build_bricks(shapes, grid, rect=None):
     segs = np.hstack([verts[src] - r2, verts[nxt[src]] - r2]).astype(
         np.float32
     )
+    # (nearest to the reference point first: see the early exit in _FRAG;
+    # one key, the entry + the distance scaled to [0, 1))
+    dist = _seg_dist0(segs)
+    key = seg_ent + dist / (1.0001 * dist.max(initial=0.0) + 1e-300)
+    segs = segs[np.argsort(key, kind='stable')]
     return {
         'segs': segs,
         'ent': (ent_brick, ids[ent_local], inside, first_seg, cnt, ref3),

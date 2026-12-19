@@ -346,3 +346,33 @@ def test_inside_matches_testing_every_edge():
     np.testing.assert_array_equal(
         sb._inside(p, ps, a, b, es, closed), expected
     )
+
+
+def test_segments_are_sorted_by_distance_from_the_reference_point():
+    """(the shader stops at the first segment too far to matter)"""
+    rng = np.random.default_rng(2)
+    paths = [
+        c + rng.uniform(2, 8) * np.c_[np.cos(t), np.sin(t)]
+        for c, t in zip(
+            rng.uniform(0, 60, (40, 2)),
+            np.sort(rng.uniform(0, 2 * np.pi, (40, 30)), axis=1),
+            strict=True,
+        )
+    ]
+    n = len(paths)
+    sh = {
+        'o': np.zeros((n, 3)),
+        'ux': np.tile([1.0, 0, 0], (n, 1)),
+        'uy': np.tile([0, 1.0, 0], (n, 1)),
+        'closed': np.ones(n, bool),
+        'hw': np.full(n, 0.5),
+        'paths': paths,
+    }
+    v3 = np.c_[np.concatenate(paths), np.zeros(30 * n)]
+    grid = sb.make_grid(v3, sh['hw'], stack=(2, np.zeros(n)), n_edges=len(v3))
+    out = sb.build_bricks(sh, grid)
+    first, cnt = out['ent'][3], out['ent'][4]
+    assert (cnt > 1).sum() > 10
+    dist = sb._seg_dist0(out['segs'])
+    for f, c in zip(first, cnt, strict=True):
+        assert np.all(np.diff(dist[f : f + c]) >= 0)

@@ -47,8 +47,11 @@ def _rebuilt(v, planes):
     return w
 
 
-@pytest.mark.parametrize('tilt', [0.6, 0.0], ids=['oblique', 'stack'])
+@pytest.mark.parametrize(
+    'tilt', [0.6, 0.0, None], ids=['oblique', 'stack', 'flat']
+)
 def test_incremental_edits_match_a_full_build(tilt):
+    """(flat: all the shapes in one plane, as in a 2D layer)"""
     rng = np.random.default_rng(0)
 
     def blob(c, r=8, m=7):
@@ -57,8 +60,9 @@ def test_incremental_edits_match_a_full_build(tilt):
 
     n = 40
     paths = [blob(rng.uniform(10, 90, 2)) for _ in range(n)]
-    z = rng.integers(0, 40, n).astype(float)
-    ang = tilt
+    flat = tilt is None
+    z = np.zeros(n) if flat else rng.integers(0, 40, n).astype(float)
+    ang = tilt or 0.0
     oblique = np.array(
         [
             [1, 0, 0, 0],
@@ -89,11 +93,14 @@ def test_incremental_edits_match_a_full_build(tilt):
     v = sb.ShapesBricksVisual()
     v.set_planes(planes())
     assert v.last_edit[0] == 'full'
+    if flat:
+        # (one brick deep)
+        assert v._grid['n'][2] == 1
     kinds = []
     for it in range(20):
         k = int(rng.integers(n))
         paths[k] = paths[k] + rng.uniform(-3, 3, 2)
-        if it % 5 == 0:
+        if it % 5 == 0 and not flat:
             z[k] = float(rng.integers(0, 40))
         v.set_planes(planes())
         kinds.append(v.last_edit[0])

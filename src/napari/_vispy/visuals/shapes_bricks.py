@@ -602,6 +602,7 @@ def make_grid(
     margin = max(margin_frac * b0, 2.0 * float(np.max(hw, initial=0.0)))
     rmax = float(np.max(hw, initial=0.0)) + margin
     g0 = lo3 - pad - rmax - 1e-6 * size
+    flat = None
     if stack is not None:
         k, offsets = stack
         u = np.unique(np.round(np.asarray(offsets, np.float64), 9))
@@ -615,15 +616,27 @@ def make_grid(
         b[o2] = coarsen * float(
             np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 16, b0)
         )
+        if len(u) == 1:
+            # one plane (e.g. a 2D layer): one brick deep, the plane in its
+            # middle, thick enough for the strokes of incremental edits (see
+            # _try_incremental: half widths up to half the margin)
+            flat = k
+            b[k] = max(float(b[o2].min()), 3.0 * margin * (1 + 1e-6))
+            g0[k] = u[0] - 0.5 * b[k]
 
     def count(b):
-        return np.maximum(
+        n = np.maximum(
             np.ceil((hi3 + pad + rmax + 1e-6 * size - g0) / b), 1
         ).astype(np.int64)
+        if flat is not None:
+            n[flat] = 1
+        return n
 
     n = count(b)
     while np.prod(n) > _MAX_BRICKS:
         b = b * 1.25
+        if flat is not None:
+            g0[flat] = u[0] - 0.5 * b[flat]
         n = count(b)
     return {
         'g0': g0,

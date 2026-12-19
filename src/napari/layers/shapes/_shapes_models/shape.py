@@ -767,8 +767,12 @@ class Shape(ABC):
 
     def _plane(self) -> tuple[npt.NDArray, npt.NDArray] | None:
         """(point, unit normal) of the plane of a displayed 3D outline, or
-        None if it is not planar (or degenerate)."""
-        return path_plane(self._edge_path)
+        None if it is not planar (or degenerate); cached with the outline."""
+        cached = self.__dict__.get('_edge_plane')
+        if cached is None or cached[0] is not self._edge_path:
+            cached = (self._edge_path, path_plane(self._edge_path))
+            self.__dict__['_edge_plane'] = cached
+        return cached[1]
 
     def _intersect_ray(
         self, position: npt.NDArray, direction: npt.NDArray

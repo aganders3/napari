@@ -1835,8 +1835,10 @@ class ShapeList:
 
     def _shape_touches_box(self, index, lo, hi) -> bool:
         """Whether the face (if filled) or outline of a shape touches the
-        box lo-hi (2D)."""
+        box lo-hi (2D), counting its edge width."""
         shape = self.shapes[index]
+        hw = 0.5 * shape.edge_width
+        lo, hi = lo - hw, hi + hw
         path = np.asarray(shape._edge_path, dtype=float)
         if not len(path):
             return False
@@ -1949,8 +1951,19 @@ class ShapeList:
         if norm == 0:
             return None, None
         direction = np.asarray(ray_direction, dtype=float) / norm
+        lo, hi = self._bounding_boxes
+        if not len(lo):
+            return None, None
+        # (the shapes whose boxes the ray goes through; along an axis it is
+        # parallel to, in the box or not)
+        step = np.where(direction == 0, 1e-300, direction)
+        with np.errstate(over='ignore'):
+            t0, t1 = (lo - position) / step, (hi - position) / step
+        near = np.minimum(t0, t1).max(axis=1) <= np.maximum(t0, t1).min(axis=1)
+        visible = self._visible_shapes
         best_t, best_index = np.inf, None
-        for index, shape in self._visible_shapes:
+        for i in np.flatnonzero(near):
+            index, shape = visible[i]
             t = shape._intersect_ray(position, direction)
             if t is not None and t < best_t:
                 best_t, best_index = t, index

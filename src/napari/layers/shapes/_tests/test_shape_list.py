@@ -710,6 +710,14 @@ def test_shapes_in_box():
     assert shape_list.shapes_in_box(np.array([[24, 8], [26, 10]])) == []
 
 
+def test_shapes_in_box_counts_the_edge_width():
+    path = Path(np.array([[0, 0], [0, 20]]), edge_width=10)
+    shape_list = ShapeList([path])
+    # over the stroke, not its centerline
+    assert shape_list.shapes_in_box(np.array([[3, 5], [4, 6]])) == [0]
+    assert shape_list.shapes_in_box(np.array([[6, 5], [7, 6]])) == []
+
+
 def test_inside_3d():
     """Rays hit the face of planar shapes, and their edges."""
     square = np.array([[0, 0, 0], [0, 10, 0], [0, 10, 10], [0, 0, 10]])
@@ -734,4 +742,8 @@ def test_inside_3d():
     # missing both
     assert shape_list._inside_3d(
         np.array([-10, 20, 5]), np.array([1, 0, 0])
+    ) == (None, None)
+    # along an axis the ray is parallel to, out of the boxes
+    assert shape_list._inside_3d(
+        np.array([2, 5, -10]), np.array([0, 0, 1])
     ) == (None, None)

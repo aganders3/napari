@@ -404,3 +404,41 @@ def test_edge_bricks_finds_every_brick_an_edge_meets():
     # (all those the edge meets; others only within rounding of the box)
     assert expected <= got
     assert len(got - expected) <= 0.01 * len(got)
+
+
+def test_bricks_are_built_once_when_sized_down(monkeypatch):
+    """(the brick size is chosen from a sample of the shapes)"""
+    rng = np.random.default_rng(5)
+    n = 2000
+    paths = list(rng.uniform(0, 100, (n, 6, 2)))
+    planes = [
+        (
+            0,
+            np.eye(4),
+            {
+                'paths': paths,
+                'closed': np.ones(n, bool),
+                'fill_color': np.ones((n, 4)),
+                'edge_color': np.ones((n, 4)),
+                'edge_width': np.ones(n),
+            },
+        )
+    ]
+    calls = []
+    build = sb.build_bricks
+
+    def counted(shapes, grid, rect=None):
+        out = build(shapes, grid, rect)
+        calls.append((len(shapes['paths']), len(out['segs'])))
+        return out
+
+    monkeypatch.setattr(sb, 'build_bricks', counted)
+    v = sb.ShapesBricksVisual()
+    v.set_planes(planes)
+    unlimited = calls[-1][1]
+    calls.clear()
+    monkeypatch.setattr(sb, '_MAX_TEXELS', 2 * unlimited)
+    v = sb.ShapesBricksVisual()
+    v.set_planes(planes)
+    assert [c for c in calls if c[0] == n] == [calls[-1]]
+    assert calls[-1][1] < unlimited

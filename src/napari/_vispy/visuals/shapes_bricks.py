@@ -26,6 +26,7 @@ _MAX_K = 16  # contributions sorted per brick
 _PAD = 0.05  # room around the shapes for edits (of their size)
 _EDGES = 8  # (stacks) edges per brick, in each plane
 _MAX_BRICKS = 1 << 21
+_SAMPLE = 256  # shapes built to size the bricks (of many)
 # texels of data (indices are float32: exact below 2**24)
 _MAX_TEXELS = 1 << 23
 
@@ -1203,15 +1204,27 @@ class ShapesBricksVisual(Visual):
         sh['aabb'], v3 = _aabb(sh, all_k)
         n_s = len(sh['paths'])
         stack = _stack(sh)
+        cap = n_s + max(64, n_s // 4)
+
+        def texels(out, scale=1.0):
+            lists = len(out['segs']) + 2 * len(out['ent'][0])
+            return 5 * cap + scale * lists
+
         # (within the budget: else coarser bricks, as large shapes are
-        # listed in every brick they cover)
-        for coarsen in 1.5 ** np.arange(12):
+        # listed in every brick they cover; sized from every few shapes, as
+        # the lists add up over the shapes, then built once)
+        sample = all_k[:: max(n_s // _SAMPLE, 1)]
+        levels = 1.5 ** np.arange(12)
+        for coarsen in levels:
             grid = make_grid(
                 v3, sh['hw'], stack=stack, n_edges=len(v3), coarsen=coarsen
             )
+            if len(sample) < n_s and coarsen < levels[-1]:
+                part = build_bricks(_subset(sh, sample), grid)
+                if texels(part, n_s / len(sample)) * 1.5 > _MAX_TEXELS:
+                    continue
             out = build_bricks(_subset(sh, all_k), grid)
-            cap = n_s + max(64, n_s // 4)
-            need = 5 * cap + len(out['segs']) + 2 * len(out['ent'][0])
+            need = texels(out)
             if need * 1.5 <= _MAX_TEXELS:
                 break
         n = grid['n']

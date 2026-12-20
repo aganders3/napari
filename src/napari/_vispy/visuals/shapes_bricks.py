@@ -35,6 +35,12 @@ _PER_THREAD = 5000  # points, at least, per thread of building
 # texels of data (indices are float32: exact below 2**24)
 _MAX_TEXELS = 1 << 23
 
+# stacks of planes: planes per brick along the stack; the shapes of one
+# plane (a brick of one plane, or a slab thinner than the planes' spacing)
+# composited in their order, front to back, without sorting
+_STACK_PLANES = 2
+_ORDERED = True
+
 
 def _box_template():
     """(corner, top) of the vertices of the outward-facing triangles of a box.
@@ -199,6 +205,12 @@ uniform float u_flat_depth;
 // drawn translated by u_move.xyz, from the bricks they were built in (a
 // grid one brick deep, seen along it: one brick per pixel)
 uniform vec4 u_move;
+// > 0.5: the shapes of a brick of one plane (> 1.5: of any brick, a slab
+// meeting one plane of the stack), top first, composited as they come
+uniform float u_ordered;
+// > 0.5: the slab is along the stack axis (only the entries of its planes:
+// sorted by plane, the .w of their first texel, then found by a search)
+uniform float u_slab_stack;
 
 const int MAX_K = %(max_k)d;
 
@@ -355,6 +367,9 @@ void main() {
         }
         // pass 0: the shapes being dragged, from the brick under the pixel
         // less their offset; pass 1: the others, from this brick
+        bool ordered = u_move.w < 0.5 && u_stack.w > 0.5
+            && (u_ordered > 1.5 || (u_ordered > 0.5 && bk.z == bk.w));
+        bool opaque = false;
         for (int pass = 0; pass < 2; pass++) {
             vec4 pbk = bk;
             vec3 pbc = bc;
@@ -369,9 +384,31 @@ void main() {
                 rro = ro - u_move.xyz;
                 pcnt = floor(pbk.y + 0.5);
             }
+            // (a slab along the stack: only the run of entries of its
+            // planes, sorted by plane, found by binary searches)
+            float e0 = 0.0;
+            if (u_slab_stack > 0.5 && pass == 1 && pcnt > 0.0) {
+                float zc = dot(u_slab.xyz, pbc);
+                float eps = 1e-5 * u_b.z;
+                vec2 zr = u_slab_range - zc + vec2(-eps, eps);
+                float l0 = 0.0, h0 = pcnt, l1 = 0.0, h1 = pcnt;
+                for (int i = 0; i < 24; i++) {
+                    if (l0 >= h0 && l1 >= h1) break;
+                    if (l0 < h0) {
+                        float m = floor(0.5 * (l0 + h0));
+                        if (fetch(pbk.x + 2.0 * m).w < zr.x) l0 = m + 1.0; else h0 = m;
+                    }
+                    if (l1 < h1) {
+                        float m = floor(0.5 * (l1 + h1));
+                        if (fetch(pbk.x + 2.0 * m).w <= zr.y) l1 = m + 1.0; else h1 = m;
+                    }
+                }
+                e0 = l0;
+                pcnt = max(l1 - l0, 0.0);
+            }
             for (int e = 0; e < 65536; e++) {
-                if (float(e) >= pcnt) break;
-                float ei = pbk.x + 2.0 * float(e);
+                if (float(e) >= pcnt || opaque) break;
+                float ei = pbk.x + 2.0 * (e0 + (ordered ? pcnt - 1.0 - float(e) : float(e)));
                 vec4 ent = fetch(ei);
                 vec3 R = pbc + fetch(ei + 1.0).xyz;
                 float shape = floor(abs(ent.x) + 0.5) - 1.0;
@@ -537,6 +574,13 @@ void main() {
                     float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
                     a *= f;
                     rgb *= f;
+                }
+                if (ordered) {
+                    acc.rgb += (1.0 - acc.a) * rgb;
+                    acc.a += (1.0 - acc.a) * a;
+                    t_hit = min(t_hit, tt);
+                    opaque = acc.a > 0.998;
+                    continue;
                 }
                 // insert by depth (ties: the shape on top first)
                 int j = nk;
@@ -712,13 +756,17 @@ def make_grid(
     rmax = float(np.max(hw, initial=0.0)) + margin
     g0 = lo3 - pad - rmax - 1e-6 * size
     flat = None
+    planes = None  # (the offsets of the planes of a stack, sorted)
     if stack is not None:
         k, offsets = stack
         u = np.unique(np.round(np.asarray(offsets, np.float64), 9))
+        planes = u
         if len(u) > 1:
-            b[k] = float(np.clip(np.diff(u).min(), b0 / 8, b0))
-            m = np.ceil((u[0] - g0[k]) / b[k])
-            g0[k] = u[0] - (m + 0.5) * b[k]
+            s = float(np.clip(np.diff(u).min(), b0 / 8, b0))
+            # (_STACK_PLANES planes per brick, the boundaries between them)
+            b[k] = max(min(_STACK_PLANES * s, b0), s)
+            m = np.ceil((u[0] - 0.5 * s - g0[k]) / b[k])
+            g0[k] = u[0] - 0.5 * s - m * b[k]
         o2 = [i for i in range(3) if i != k]
         area = float(np.prod(np.maximum(hi3[o2] - lo3[o2], 1e-3 * size)))
         per_plane = max(n_edges / len(u), 1.0)
@@ -753,6 +801,7 @@ def make_grid(
         'n': n,
         'margin': margin,
         'stack': None if stack is None else stack[0],
+        'planes': planes,
     }
 
 
@@ -1104,6 +1153,8 @@ class ShapesBricksVisual(Visual):
         p['u_stack'] = (0.0, 0.0, 0.0, 0.0)
         p['u_hw_max'] = 0.0
         p['u_move'] = (0.0, 0.0, 0.0, 0.0)
+        p['u_ordered'] = 0.0
+        p['u_slab_stack'] = 0.0
         self._move = None  # (shapes dragged, the latest shapes)
         self._settle_timer = None
         self.freeze()
@@ -1347,18 +1398,38 @@ class ShapesBricksVisual(Visual):
         end = o_ent + 2 * n_e
         if end > len(self._d):
             return False
+        n = self._grid['n']
+        k = self._grid['stack']
+        off = np.zeros(n_e)
+        if k is not None and n_e:
+            # a stack: the plane of each entry, from its brick's center along
+            # the stack axis; in each brick, by plane, then by shape (a slab
+            # along the stack: one run of them, found by a binary search)
+            g0, b = self._grid['g0'], self._grid['b']
+            cell = (
+                ent_brick // (n[0] * n[1]),
+                (ent_brick // n[0]) % n[1],
+                ent_brick % n[0],
+            )[::-1][k]
+            off = self._sh['o'][ent_shape, k] - (g0[k] + (cell + 0.5) * b[k])
+            order = np.lexsort((ent_shape, off, ent_brick))
+            ent_brick, ent_shape, inside = (
+                ent_brick[order],
+                ent_shape[order],
+                inside[order],
+            )
+            pos, cnt, ref, off = pos[order], cnt[order], ref[order], off[order]
         d = self._d
         d[o_seg:o_ent] = segs
         ent = d[o_ent:end].reshape(n_e, 2, 4)
         ent[:, 0, 0] = np.where(inside, -(ent_shape + 1), ent_shape + 1)
         ent[:, 0, 1] = pos + o_seg
         ent[:, 0, 2] = cnt
-        ent[:, 0, 3] = 0
+        ent[:, 0, 3] = off
         ent[:, 1, :3] = ref
         ent[:, 1, 3] = 0
         self._top = end
         # the bricks of rect: their new lists (or none)
-        n = self._grid['n']
         lo, hi = rect
         _, ijk = _expand3(lo[None], hi[None])
         bi = (ijk[:, 2] * n[1] + ijk[:, 1]) * n[0] + ijk[:, 0]
@@ -1368,19 +1439,8 @@ class ShapesBricksVisual(Visual):
             counts = np.diff(np.append(run, n_e))
             self._bricks[ent_brick[run], 0] = o_ent + 2 * run
             self._bricks[ent_brick[run], 1] = counts
-            k = self._grid['stack']
             if k is not None:
-                # the range of the planes of its shapes, along the stack
-                # axis, from its center
-                g0, b = self._grid['g0'], self._grid['b']
-                cell = (
-                    ent_brick // (n[0] * n[1]),
-                    (ent_brick // n[0]) % n[1],
-                    ent_brick % n[0],
-                )[::-1][k]
-                off = self._sh['o'][ent_shape, k] - (
-                    g0[k] + (cell + 0.5) * b[k]
-                )
+                # the range of the planes of its shapes
                 self._bricks[ent_brick[run], 2] = np.minimum.reduceat(off, run)
                 self._bricks[ent_brick[run], 3] = np.maximum.reduceat(off, run)
         if upload and end > o_seg:
@@ -1397,8 +1457,8 @@ class ShapesBricksVisual(Visual):
         occ = occ.reshape(nc[2], 4, nc[1], 4, nc[0], 4).sum((1, 3, 5))
         coarse = np.zeros((int(np.prod(nc)), 4), np.float32)
         coarse[:, 0] = occ.reshape(-1)
-        coarse = _rows(coarse)
         p = self.shared_program
+        coarse = _rows(coarse)
         if self._tex_coarse is None:
             self._tex_coarse = gloo.Texture2D(
                 coarse, internalformat='rgba32f', interpolation='nearest'
@@ -1600,6 +1660,13 @@ class ShapesBricksVisual(Visual):
         p['u_flat_depth'] = flat_depth
         dz = 0.5 * (1.0 - a_fb[2]) if a_fb[2] < 0.5 else -0.5 * (1.0 + a_fb[2])
         p['u_dz'] = float(dz) or 0.5
+        p['u_ordered'] = float(_ORDERED) * (1.0 + self._one_plane_in_slab())
+        k = grid['stack']
+        p['u_slab_stack'] = float(
+            self._slab is not None
+            and k is not None
+            and bool(np.isclose(self._slab[0][k], 1.0))
+        )
         if self._slab is None:
             p['u_slab'] = (0.0, 0.0, 1.0, 0.0)
         else:
@@ -1633,6 +1700,20 @@ class ShapesBricksVisual(Visual):
         finally:
             for f, a in zip(filters, alphas, strict=True):
                 f.fshader['alpha'] = float(a)
+
+    def _one_plane_in_slab(self):
+        """Whether the slab meets at most one plane of the stack (normal to
+        it): then the shapes it shows are all in one plane."""
+        grid, slab = self._grid, self._slab
+        if slab is None or grid['planes'] is None:
+            return False
+        axis, lo, hi, _ = slab
+        if not np.isclose(abs(axis[grid['stack']]), 1.0):
+            return False
+        u = grid['planes']
+        return (
+            int(np.searchsorted(u, hi, 'right') - np.searchsorted(u, lo)) <= 1
+        )
 
     def _compute_bounds(self, axis, view):
         return None

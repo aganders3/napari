@@ -15,6 +15,10 @@ from napari.utils.events import disconnect_events
 from napari.utils.shapes_renderer import ShapesRenderer, get_renderer
 
 # (bricks, a 2D view of nD shapes: the opacity at the ends of a thick slice)
+# (bricks, 2D views of nD shapes: the shapes within this many times the
+# slab's thickness of it (a thin slab: none), along the depth, so that moving
+# it by as much rebuilds nothing)
+_SLAB_PAD = 1.0
 _SLAB_FADE = 0.75
 
 if typing.TYPE_CHECKING:
@@ -30,6 +34,9 @@ class VispyShapesLayer(VispyBaseLayer):
     def __init__(self, layer: Shapes, font_info: FontInfo) -> None:
         node = ShapesVisual(font_info=font_info)
         self._renderer = None  # (the one drawing the shapes)
+        # (bricks: the range of the depth whose shapes are drawn, and the
+        # slice of the other dims it is for)
+        self._slab_window = None
         super().__init__(layer, node, font_info=font_info)
 
         self._on_highlight_change_debounc = qdebounced(
@@ -139,18 +146,26 @@ class VispyShapesLayer(VispyBaseLayer):
         return planes, lines
 
     def _set_brick_data(self) -> None:
-        """Draw the shapes in bricks: in 3D, the displayed shapes; in 2D
-        (nD shapes), all those in the slice of the other dims, in 3D (the last
-        dim not displayed is the depth), cut to the slab of the slice."""
+        """Draw the shapes in bricks: 2D shapes as they are; nD shapes, those
+        in the slice of the other dims, in 3D (in a 2D view, the last dim not
+        displayed is the depth, and they are cut to the slab of the slice).
+
+        The same bricks draw 2D and 3D views: in a 2D view, at first only the
+        shapes near the slab (see _SLAB_PAD); once all of them have been
+        (in a 3D view), those, as long as the slice of the other dims stays.
+        Then moving the slice (or its thickness, or the view) moves the slab:
+        nothing is rebuilt."""
         layer = self.layer
         bricks = self.node.shape_bricks
         sl = layer._slice_input
-        if sl.ndisplay == 3 or layer.ndim == 2:
+        if layer.ndim == 2:
+            self._slab_window = None
             planes, lines = self._displayed_planes()
             bricks.set_slab(None, flat_view=sl.ndisplay == 2)
             bricks.set_planes(planes)
             self._set_edge_data(lines)
             return
+        view3 = sl.ndisplay == 3
         data_view = layer._data_view
         shapes = data_view.shapes
         order = list(sl.order)
@@ -161,6 +176,29 @@ class VispyShapesLayer(VispyBaseLayer):
         thin = np.isclose(low, high)
         low[thin] -= 0.5
         high[thin] += 0.5
+        # the shapes within the window around the slab (moved past it: a new
+        # window around it; in 3D, or once built for 3D: all of them)
+        d = dims3[0]
+        key = (dims3, tuple(low[others]), tuple(high[others]))
+        at = (tuple(point), tuple(m_left), tuple(m_right), view3)
+        win = self._slab_window
+        whole = view3 or (
+            win is not None and win[0] == key and win[1] == -np.inf
+        )
+        if whole:
+            if win is None or win[0] != key or win[1] != -np.inf:
+                win = (key, -np.inf, np.inf, at, None)
+        elif (
+            win is None or win[0] != key or low[d] < win[1] or high[d] > win[2]
+        ):
+            pad = 0.0 if thin[d] else _SLAB_PAD * (high[d] - low[d])
+            win = (key, low[d] - pad, high[d] + pad, at, None)
+        if win is self._slab_window and win[3] != at and win[4] is not None:
+            # (only the slice or the view changed, within the window: only
+            # the slab, and the edges cut to it)
+            self._slab_window = (*win[:3], at, win[4])
+            self._set_view(view3, low[d], high[d], thin[d], *win[4])
+            return
         indices = []
         paths = {}
         for i in data_view._z_order:
@@ -170,6 +208,8 @@ class VispyShapesLayer(VispyBaseLayer):
                 np.all(box[0, others] >= low[others])
                 and np.all(box[1, others] <= high[others])
             ):
+                continue
+            if box[1, d] < win[1] or box[0, d] > win[2]:
                 continue
             # (x, y, z: the depth; cached, so unchanged shapes are not
             # rebuilt)
@@ -191,23 +231,35 @@ class VispyShapesLayer(VispyBaseLayer):
             (key, *self._plane_data(key, ks, offsets, paths))
             for key, (ks, offsets) in stacks.items()
         ]
-        d = dims3[0]
-        fade = 0.0 if thin[d] else _SLAB_FADE
-        bricks.set_slab(
-            (0.0, 0.0, 1.0), low[d], high[d], fade=fade, flat_view=True
-        )
         bricks.set_planes(planes)
         # (shapes not in a plane: their edges, cut to the slab)
         lines = [i for i in lines if shapes[i].edge_width > 0]
+        line_paths = [paths[i] for i in lines]
+        self._slab_window = (key, win[1], win[2], at, (lines, line_paths))
+        self._set_view(view3, low[d], high[d], thin[d], lines, line_paths)
+
+    def _set_view(self, view3, low, high, thin, lines, paths):
+        """Bricks, nD shapes: in 3D, all; in 2D, the slab (low, high along
+        the depth), and the edges of the shapes lines (not in a plane; their
+        paths, x, y, depth) cut to it."""
+        shapes = self.layer._data_view.shapes
+        if view3:
+            self.node.shape_bricks.set_slab(None, flat_view=False)
+            self._set_edge_data(lines)
+            return
+        fade = 0.0 if thin else _SLAB_FADE
+        self.node.shape_bricks.set_slab(
+            (0.0, 0.0, 1.0), low, high, fade=fade, flat_view=True
+        )
         owner, xyz, connect = _clip_to_slab(
-            [paths[i] for i in lines],
+            paths,
             [shapes[i]._edge_closed for i in lines],
             [shapes[i].edge_width for i in lines],
-            low[d],
-            high[d],
+            low,
+            high,
         )
-        mid = 0.5 * (low[d] + high[d])
-        half = 0.5 * (high[d] - low[d])
+        mid = 0.5 * (low + high)
+        half = 0.5 * (high - low)
         alpha = 1.0 - fade * np.abs(xyz[:, 2] - mid) / half
         lines = np.asarray(lines, dtype=int)
         self._set_edge_data(lines, (lines[owner], xyz[:, :2], alpha, connect))

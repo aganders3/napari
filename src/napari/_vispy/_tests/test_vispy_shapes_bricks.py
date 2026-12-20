@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from napari._vispy.layers import shapes as shapes_layer_module
 from napari._vispy.layers.shapes import VispyShapesLayer
 from napari._vispy.utils.qt_font import FontInfo
 from napari._vispy.visuals import shapes_bricks as sb
@@ -236,12 +237,18 @@ def _crossing_squares():
 
 
 @pytest.mark.parametrize(
-    ('point', 'margin', 'slab'),
-    [(60, 0, (59.5, 60.5)), (50, 3, (47, 53))],
+    ('point', 'margin', 'slab', 'n_shapes'),
+    [
+        (60, 0, (59.5, 60.5), 1),
+        (50, 0, (49.5, 50.5), 2),
+        (57, 2, (55, 59), 1),
+        (53, 2, (51, 55), 2),
+    ],
 )
-def test_2d_view_cuts_all_shapes_to_the_slice(point, margin, slab):
-    """With bricks, a 2D view of nD shapes draws all of them (in 3D: the
-    depth is the dim not displayed), cut to the slab of the slice."""
+def test_2d_view_cuts_shapes_near_the_slice(point, margin, slab, n_shapes):
+    """With bricks, a 2D view of nD shapes draws those in the slab, or within
+    _SLAB_PAD of its thickness of a thick one (in 3D: the depth is the dim not
+    displayed), cut to the slab."""
     get_settings().experimental.shapes_renderer = 'bricks'
     layer = _crossing_squares()
     dims = Dims(ndim=3, ndisplay=2, range=((0, 100, 1),) * 3)
@@ -251,29 +258,49 @@ def test_2d_view_cuts_all_shapes_to_the_slice(point, margin, slab):
     layer._slice_dims(dims)
     vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
     bricks = vispy_layer.node.shape_bricks
-    # (both squares: the one at z = 50 is out of the slice at 60, the other
-    # one crosses it)
-    assert bricks.n_shapes == 2
+    # (the square at z = 50: near enough the slab, or not; the other one
+    # crosses it)
+    assert bricks.n_shapes == n_shapes
     axis, lo, hi, fade = bricks._slab
     np.testing.assert_allclose(axis, [0, 0, 1])
     assert (lo, hi) == slab
     assert (fade > 0) == (margin > 0)
-    assert bricks._flat_view
 
 
-def test_slice_changes_do_not_rebuild_the_bricks():
+def test_2d_view_moves_a_thick_slab_within_its_window():
+    """A thick slab's slices within the window (_SLAB_PAD of its thickness
+    around the first one) only move the slab; past it, the window moves (and
+    the shapes in it are rebuilt). A thin slab has none."""
     get_settings().experimental.shapes_renderer = 'bricks'
     layer = _crossing_squares()
     dims = Dims(ndim=3, ndisplay=2, range=((0, 100, 1),) * 3)
+    dims.point = (60, 0, 0)
+    dims.margin_left = (2, 0, 0)
+    dims.margin_right = (2, 0, 0)
     layer._slice_dims(dims)
     vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
     bricks = vispy_layer.node.shape_bricks
-    for z in (30, 50, 70):
+    pad = shapes_layer_module._SLAB_PAD * 4
+    calls = []
+    set_planes = bricks.set_planes
+    bricks.set_planes = lambda planes: (calls.append(1), set_planes(planes))
+    for z in (60 + pad, 60 - pad):
         dims.point = (z, 0, 0)
         layer._slice_dims(dims)
-        vispy_layer._on_data_change()
-        assert bricks.last_edit == ('incremental', 0)
-        assert bricks._slab[1:3] == (z - 0.5, z + 0.5)
+        assert not calls
+        assert bricks._slab[1:3] == (z - 2, z + 2)
+    dims.point = (53, 0, 0)
+    layer._slice_dims(dims)
+    assert len(calls) == 1
+    assert bricks.n_shapes == 2
+    dims.margin_left = (0, 0, 0)
+    dims.margin_right = (0, 0, 0)
+    # (thin, in the window: the slab moves; past it, every slice rebuilds)
+    for z, n_calls in ((54, 1), (60, 2), (61, 3)):
+        dims.point = (z, 0, 0)
+        layer._slice_dims(dims)
+        assert len(calls) == n_calls
+    assert bricks._flat_view
 
 
 @pytest.mark.parametrize(
@@ -482,3 +509,30 @@ def test_bricks_built_in_threads_match_one_build(monkeypatch):
         v.set_planes([(0, np.eye(4), shapes)])
         built.append(_lists(v))
     assert built[0] == built[1]
+
+
+def test_2d_and_3d_views_share_the_bricks():
+    """Once all the shapes are built (for a 3D view), 2D views draw from the
+    same bricks: switching views, or moving the slice, rebuilds nothing."""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    layer = _crossing_squares()
+    dims = Dims(ndim=3, ndisplay=2, range=((0, 100, 1),) * 3)
+    dims.point = (60, 0, 0)
+    layer._slice_dims(dims)
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+    bricks = vispy_layer.node.shape_bricks
+    assert bricks.n_shapes == 1
+    dims.ndisplay = 3
+    layer._slice_dims(dims)
+    assert bricks.n_shapes == 2
+    assert bricks._slab is None
+    calls = []
+    set_planes = bricks.set_planes
+    bricks.set_planes = lambda planes: (calls.append(1), set_planes(planes))
+    for ndisplay, z in ((2, 60), (2, 20), (3, 20), (2, 90)):
+        dims.ndisplay = ndisplay
+        dims.point = (z, 0, 0)
+        layer._slice_dims(dims)
+        assert (bricks._slab is None) == (ndisplay == 3)
+    assert not calls
+    assert bricks.n_shapes == 2

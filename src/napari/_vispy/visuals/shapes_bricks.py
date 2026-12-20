@@ -40,6 +40,10 @@ _MAX_TEXELS = 1 << 23
 # composited in their order, front to back, without sorting
 _STACK_PLANES = 2
 _ORDERED = True
+# stacks: the bricks of an edge reach less far along the stack axis (this
+# much of the margin, beyond the half width), so that a brick seldom lists
+# the shapes of the planes of its neighbours
+_STACK_MARGIN = 0.25
 
 
 def _box_template():
@@ -471,6 +475,7 @@ void main() {
                 float d2p = 1e30;
                 float dray = 1e30;
                 float tray = 0.0;
+                bool ray_at = false;
                 float seg0 = floor(ent.y + 0.5);
                 float n_seg = floor(ent.z + 0.5);
                 // the segments are sorted by distance from the reference
@@ -549,6 +554,7 @@ void main() {
                         if (mine && dist < dray) {
                             dray = dist;
                             tray = t;
+                            ray_at = at_plane;
                         }
                     }
                 }
@@ -568,7 +574,10 @@ void main() {
                 float a = edge_a + (1.0 - edge_a) * fill_a;
                 if (a <= 0.0) continue;
                 vec3 rgb = edge_a * edge.rgb + (1.0 - edge_a) * fill_a * fill.rgb;
-                float tt = fill_a > 0.0 ? tq : tray;
+                // (a stack, a stroke at its plane: at the plane, as its fill,
+                // so that the shapes of a plane are in their order, as when
+                // composited in it, see ordered)
+                float tt = fill_a > 0.0 || (ray_at && u_stack.w > 0.5) ? tq : tray;
                 if (slab && u_fade > 0.0) {
                     float sd = abs(dot(u_slab.xyz, rro + tt * rd) - s_mid);
                     float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
@@ -800,6 +809,7 @@ def make_grid(
         'b': b,
         'n': n,
         'margin': margin,
+        'kmargin': _STACK_MARGIN * margin,
         'stack': None if stack is None else stack[0],
         'planes': planes,
     }
@@ -901,6 +911,11 @@ def build_bricks(shapes, grid, rect=None):
     # (candidates: the bricks whose box, grown by that, meets the edge)
     grow = np.repeat(reach[sid[e]][:, None], 3, axis=1)
     grow[:, o2] += 0.5 * float(np.linalg.norm(b[o2]))
+    # (a stack: along it, less far)
+    ks = grid.get('stack')
+    if ks is not None:
+        reach_s = (hw + grid['kmargin'])[sid[e]]
+        grow[:, ks] = np.minimum(grow[:, ks], reach_s)
     grow += 1e-7 * float(np.max(n * b))
     item, ijk = _edge_bricks(a3, b3, grow, g0, b, rlo, rhi, o2[0])
     cen = g0 + (ijk + 0.5) * b
@@ -918,6 +933,10 @@ def build_bricks(shapes, grid, rect=None):
         0.0,
     )
     ok = dk**2 + dx**2 <= reach[sid[e]][item] ** 2
+    if ks is not None:
+        # (the planes of a stack are along its axis: the edge's, exactly)
+        cen_s = cen[:, ks]
+        ok &= np.abs(ai[:, ks] - cen_s) <= 0.5 * b[ks] + reach_s[item]
     item, ijk = item[ok], ijk[ok]
     brick_e = (ijk[:, 2] * n[1] + ijk[:, 1]) * n[0] + ijk[:, 0]
     pe = e[item]

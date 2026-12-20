@@ -536,3 +536,34 @@ def test_2d_and_3d_views_share_the_bricks():
         assert (bricks._slab is None) == (ndisplay == 3)
     assert not calls
     assert bricks.n_shapes == 2
+
+
+def test_stack_bricks_list_their_planes_sorted():
+    """A stack: a brick lists the shapes of its planes (not its neighbours'
+    beyond the half width and the stack margin), by plane then by shape."""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    t = np.linspace(0, 2 * np.pi, 10, endpoint=False)
+    ring = np.c_[30 + 20 * np.cos(t), 30 + 20 * np.sin(t)]
+    data = [np.c_[np.full(10, z), ring + z] for z in range(12) for _ in (0, 1)]
+    layer = Shapes(data, shape_type='polygon', edge_width=0.4)
+    dims = Dims(
+        ndim=3, ndisplay=3, range=((0, 12, 1), (0, 100, 1), (0, 100, 1))
+    )
+    layer._slice_dims(dims)
+    bricks = VispyShapesLayer(layer, font_info=FontInfo()).node.shape_bricks
+    grid = bricks._grid
+    k = grid['stack']
+    assert k is not None
+    reach = 0.5 * grid['b'][k] + 0.2 + grid['kmargin'] + 1e-6
+    d, n = bricks._d, grid['n']
+    for bi in np.flatnonzero(bricks._bricks[:, 1] > 0):
+        first, cnt = int(bricks._bricks[bi, 0]), int(bricks._bricks[bi, 1])
+        ent = d[first : first + 2 * cnt : 2]
+        off, shape = ent[:, 3], np.abs(ent[:, 0]) - 1
+        assert np.all(np.abs(off) <= reach)
+        order = np.lexsort((shape, off))
+        assert np.array_equal(order, np.arange(cnt))
+        ijk = (bi % n[0], (bi // n[0]) % n[1], bi // (n[0] * n[1]))
+        center = grid['g0'][k] + (ijk[k] + 0.5) * grid['b'][k]
+        z = bricks._sh['o'][shape.astype(int), k]
+        assert np.allclose(z - center, off, atol=1e-4)

@@ -40,7 +40,7 @@ def _rebuilt(v, planes):
     ks = np.arange(len(sh['paths']))
     out = sb.build_bricks(sb._subset(sh, ks), v._grid)
     w._grid, w._sh, w._cap = v._grid, sh, v._cap
-    w._top = 5 * w._cap
+    w._top = sb._ROW * w._cap
     w._d = np.zeros((len(v._d) * 4, 4), np.float32)
     w._bricks = np.zeros_like(v._bricks)
     w._write_shapes(ks, upload=False)
@@ -48,10 +48,61 @@ def _rebuilt(v, planes):
     return w
 
 
+@pytest.fixture
+def ray_march(monkeypatch):
+    """Exercise brick construction even for shapes that fit the quad path."""
+    monkeypatch.setattr(sb, '_DIRECT_MAX_SEG', 0)
+
+
+def test_direct_edit_updates_segments_and_invalidates_fallback():
+    paths = [
+        np.array([[0.0, 0], [2, 0], [0, 2]]),
+        np.array([[3.0, 3], [5, 3], [3, 5]]),
+    ]
+    data = {
+        'paths': paths,
+        'sources': paths,
+        'closed': np.ones(2, bool),
+        'fill_color': np.ones((2, 4)),
+        'edge_color': np.ones((2, 4)),
+        'edge_width': np.ones(2),
+    }
+    planes = [(None, np.eye(4), data)]
+    visual = sb.ShapesBricksVisual()
+    visual.set_planes(planes)
+    assert visual._grid is None
+    direct = visual._direct
+    visual._ensure_bricks()
+    old_bricks = visual._bricks
+
+    paths[0] = paths[0].copy()
+    paths[0][1, 0] = 3
+    visual.set_planes(planes)
+    assert visual._direct is direct
+    assert visual.last_edit == ('direct', 1)
+    assert visual._bricks_dirty
+    fresh = sb._direct_build(sb._gather(planes), 2, direct['base_pt'])
+    for key in ('box', 'org', 'seg', 'tex_arr'):
+        np.testing.assert_array_equal(direct[key], fresh[key])
+
+    visual._ensure_bricks()
+    assert visual._bricks is not old_bricks
+    assert _lists(visual) == _lists(_rebuilt(visual, planes))
+
+    visual.set_slab(flat_view=True)
+    paths[0] = paths[0] + [0.5, -0.25]
+    visual.set_planes(planes)
+    assert visual.last_edit == ('move', 0)
+    assert direct['seg'][0, 3] == 1
+    visual._settle()
+    assert visual.last_edit == ('direct', 1)
+    assert direct['seg'][0, 3] == 0
+
+
 @pytest.mark.parametrize(
     'tilt', [0.6, 0.0, None], ids=['oblique', 'stack', 'flat']
 )
-def test_incremental_edits_match_a_full_build(tilt):
+def test_incremental_edits_match_a_full_build(tilt, ray_march):
     """(flat: all the shapes in one plane, as in a 2D layer)"""
     rng = np.random.default_rng(0)
 
@@ -157,7 +208,7 @@ def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
         assert _lists(v) == _lists(_rebuilt(v, planes())), it
 
 
-def test_dragged_shapes_are_drawn_offset_until_they_settle():
+def test_dragged_shapes_are_drawn_offset_until_they_settle(ray_march):
     rng = np.random.default_rng(2)
     t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
     big = np.c_[50 + 30 * np.cos(t), 50 + 30 * np.sin(t)]
@@ -193,13 +244,13 @@ def test_dragged_shapes_are_drawn_offset_until_they_settle():
         assert v.last_edit[0] == 'move'
         # (the bricks stay; the shape is flagged and offset)
         assert _lists(v) == built
-        assert v._d[0, 0] == 1.0
+        assert v._d[1, 0] == 1.0
         np.testing.assert_allclose(
             v.shared_program['u_move'], [0.5 * i, -0.25 * i, 0, 1]
         )
     v._settle()
     assert v._move is None
-    assert v._d[0, 0] == 0.0
+    assert v._d[1, 0] == 0.0
     assert v.shared_program['u_move'][3] == 0.0
     assert _lists(v) == _lists(_rebuilt(v, planes()))
     # an edit that is not a translation ends a drag (rebuilt where dragged)
@@ -433,7 +484,7 @@ def test_edge_bricks_finds_every_brick_an_edge_meets():
     assert len(got - expected) <= 0.01 * len(got)
 
 
-def test_bricks_are_built_once_when_sized_down(monkeypatch):
+def test_bricks_are_built_once_when_sized_down(monkeypatch, ray_march):
     """(the brick size is chosen from a sample of the shapes)"""
     rng = np.random.default_rng(5)
     n = 2000
@@ -472,7 +523,7 @@ def test_bricks_are_built_once_when_sized_down(monkeypatch):
     assert calls[-1][1] < unlimited
 
 
-def _lists(v):
+def _ordered_lists(v):
     """Each brick's entries: (shape, ref, its segments), wherever stored."""
     d, out = v._d, []
     for off, cnt, _, _ in v._bricks:
@@ -490,7 +541,7 @@ def _lists(v):
     return out
 
 
-def test_bricks_built_in_threads_match_one_build(monkeypatch):
+def test_bricks_built_in_threads_match_one_build(monkeypatch, ray_march):
     rng = np.random.default_rng(6)
     n = 300
     paths = list(rng.uniform(0, 100, (n, 6, 2)))
@@ -507,7 +558,7 @@ def test_bricks_built_in_threads_match_one_build(monkeypatch):
         monkeypatch.setattr(sb, '_THREADS', 4)
         v = sb.ShapesBricksVisual()
         v.set_planes([(0, np.eye(4), shapes)])
-        built.append(_lists(v))
+        built.append(_ordered_lists(v))
     assert built[0] == built[1]
 
 
@@ -538,7 +589,7 @@ def test_2d_and_3d_views_share_the_bricks():
     assert bricks.n_shapes == 2
 
 
-def test_stack_bricks_list_their_planes_sorted():
+def test_stack_bricks_list_their_planes_sorted(ray_march):
     """A stack: a brick lists the shapes of its planes (not its neighbours'
     beyond the half width and the stack margin), by plane then by shape."""
     get_settings().experimental.shapes_renderer = 'bricks'

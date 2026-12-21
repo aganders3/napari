@@ -21,7 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from vispy import gloo
 from vispy.visuals import Visual
-from vispy.visuals.filters import Alpha
+from vispy.visuals.filters import Alpha, Clipper, PickingFilter
+from vispy.visuals.filters.clipping_planes import PlanesClipper
 
 _TEX_WIDTH = 4096
 _BRICKS = 32  # along the longest side
@@ -29,11 +30,23 @@ _MAX_K = 16  # contributions sorted per brick
 _PAD = 0.05  # room around the shapes for edits (of their size)
 _EDGES = 8  # (stacks) edges per brick, in each plane
 _MAX_BRICKS = 1 << 21
-_SAMPLE = 128  # shapes built to size the bricks (of many)
 _THREADS = min(8, os.cpu_count() or 1)  # building the bricks
-_PER_THREAD = 5000  # points, at least, per thread of building
-# texels of data (indices are float32: exact below 2**24)
-_MAX_TEXELS = 1 << 23
+_PER_THREAD = 25000  # points, at least, per thread of building
+# texels of data (indices are float32: exact up to 2**24)
+_MAX_TEXELS = (1 << 24) - _TEX_WIDTH
+_ROW = 6  # texels of a shape (row 0 = bounding ball)
+# direct quad path: shapes with at most this many edges get one tight AABB
+# quad each (no brick duplication, no ray march); larger shapes use brick
+# quads with the same shader
+_DIRECT_MAX_SEG = 64
+# minimum |dot(view_dir, stack_normal)| for the direct quad path in 3D
+# (more edge-on views fall back to the ray-marcher for exact 3D tubes)
+_DIRECT_MIN_COS = 0.15
+# Dense translucent stacks benefit from compositing front-to-back and
+# terminating rays when their accumulated alpha reaches one.
+_DIRECT_MAX_OVERDRAW = 32
+_QUAD_TRIS = np.array([0, 1, 2, 2, 1, 3], np.uint32)
+_QUAD_CORNERS = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], np.float32)
 
 # stacks of planes: planes per brick along the stack; the shapes of one
 # plane (a brick of one plane, or a slab thinner than the planes' spacing)
@@ -175,8 +188,10 @@ void main() {
 _FRAG = """
 uniform sampler2D u_data;
 uniform vec2 u_tex_shape;
+uniform vec2 u_tex_inv;
 uniform sampler2D u_bricks;
 uniform vec2 u_bricks_shape;
+uniform vec2 u_bricks_inv;
 // the anchor (the origin of rays and positions here): in brick u_ca (exact),
 // at u_fa in it
 uniform vec3 u_ca;
@@ -193,6 +208,7 @@ uniform float u_margin;  // of the lists, beyond the half widths
 // coarse level: entries in each block of 4x4x4 bricks (empty: skipped)
 uniform sampler2D u_coarse;
 uniform vec2 u_coarse_shape;
+uniform vec2 u_coarse_inv;
 uniform vec3 u_nc;
 // a slab (if u_slab.w > 0.5): its axis (unit), its range along it (from the
 // anchor); hits fade by u_fade from its middle to its ends
@@ -218,28 +234,29 @@ uniform float u_slab_stack;
 
 const int MAX_K = %(max_k)d;
 
-// u_data: shapes (5 texels: moving, -, -, half width; x axis, closed; y axis, -;
-// fill; edge), segments (ax, ay, bx, by, in the shape's plane, from the
-// entry's reference point), entries (2 texels: +-(shape + 1) (negative: the
-// reference point is inside), first segment, segments; the reference point
-// (the brick center projected onto the plane), from the brick center)
+// u_data: shapes (6 texels: bounding ball (center from grid origin, radius);
+// moving, -, -, half width; x axis, closed; y axis, -; fill; edge),
+// segments (ax, ay, bx, by, in the shape's plane, from the entry's reference
+// point), entries (2 texels: +-(shape + 1) (negative: the reference point is
+// inside), first segment, segments, plane offset; the reference point (the
+// brick center projected onto the plane), from the brick center)
 vec4 fetch(float i) {
-    float row = floor(i / u_tex_shape.x);
+    float row = floor(i * u_tex_inv.x);
     float col = i - row * u_tex_shape.x;
-    return texture2D(u_data, (vec2(col, row) + 0.5) / u_tex_shape);
+    return texture2D(u_data, (vec2(col, row) + 0.5) * u_tex_inv);
 }
 
 // the bricks and the blocks: one texel each, in rows (linear index)
 vec4 fetch_brick(float i) {
-    float row = floor(i / u_bricks_shape.x);
+    float row = floor(i * u_bricks_inv.x);
     float col = i - row * u_bricks_shape.x;
-    return texture2D(u_bricks, (vec2(col, row) + 0.5) / u_bricks_shape);
+    return texture2D(u_bricks, (vec2(col, row) + 0.5) * u_bricks_inv);
 }
 
 float fetch_block(float i) {
-    float row = floor(i / u_coarse_shape.x);
+    float row = floor(i * u_coarse_inv.x);
     float col = i - row * u_coarse_shape.x;
-    return texture2D(u_coarse, (vec2(col, row) + 0.5) / u_coarse_shape).x;
+    return texture2D(u_coarse, (vec2(col, row) + 0.5) * u_coarse_inv).x;
 }
 
 vec3 from_fb(vec3 d) {
@@ -318,13 +335,14 @@ void main() {
     vec3 inv = 1.0 / max(abs(d), vec3(1e-20));
     vec3 tm = ((c + max(st, 0.0)) - o) * st * inv;
     float t_in = t0;
+    // the anchor, from the grid's origin (float32: the balls, with slack)
+    vec3 ag = (u_ca + u_fa) * u_b;
+    float slack = 1e-5 * length(u_n * u_b);
     vec4 acc = vec4(0.0);
     float t_hit = 1e30;
     // the nearest MAX_K contributions of the brick, sorted as they come
     // (one more slot: the overflow is merged under the last one)
-    vec4 col[MAX_K + 1];
-    float tk[MAX_K + 1];
-    float sk[MAX_K + 1];
+%(sort_decl)s
     vec3 cblk = vec3(-1.0);
     float coarse_n = 0.0;
     for (int it = 0; it < 2048; it++) {
@@ -414,16 +432,23 @@ void main() {
                 if (float(e) >= pcnt || opaque) break;
                 float ei = pbk.x + 2.0 * (e0 + (ordered ? pcnt - 1.0 - float(e) : float(e)));
                 vec4 ent = fetch(ei);
-                vec3 R = pbc + fetch(ei + 1.0).xyz;
                 float shape = floor(abs(ent.x) + 0.5) - 1.0;
-                float sh = 5.0 * shape;
-                vec4 s0 = fetch(sh);
+                float sh = %(row)d.0 * shape;
+                // (the ray past the bounding ball of the shape: skip it)
+                vec4 ball = fetch(sh);
+                vec3 wc = ball.xyz - ag - rro;
+                float tc = dot(wc, rd);
+                vec3 pc = wc - tc * rd;
+                float rb = ball.w + 2.0 * px_at(clamp(tc + ball.w, t0, t1)) + slack;
+                if (dot(pc, pc) > rb * rb) continue;
+                vec4 s0 = fetch(sh + 1.0);
                 if ((pass == 0) != (s0.x > 0.5)) continue;
-                vec4 s1 = fetch(sh + 1.0);
-                vec4 s2 = fetch(sh + 2.0);
+                vec4 s1 = fetch(sh + 2.0);
+                vec4 s2 = fetch(sh + 3.0);
+                vec3 R = pbc + fetch(ei + 1.0).xyz;
                 vec3 UX = s1.xyz;
                 vec3 UY = s2.xyz;
-                vec3 N = cross(UX, UY);
+                vec3 N = u_stack.w > 0.5 ? u_stack.xyz : cross(UX, UY);
                 float hw0 = s0.w;
                 float dn = dot(N, rd);
                 float tp = abs(dn) > 1e-9 ? dot(N, R - rro) / dn : 1e30;
@@ -443,13 +468,38 @@ void main() {
                     if (s_in * s_out > 0.0
                         && min(abs(s_in), abs(s_out)) > hw0 + px_far) continue;
                 }
-                vec4 fill = fetch(sh + 3.0);
-                vec4 edge = fetch(sh + 4.0);
+                vec4 fill = fetch(sh + 4.0);
+                vec4 edge = fetch(sh + 5.0);
                 fill.a *= u_opacity;
                 edge.a *= u_opacity;
                 bool do_fill = home && s1.w > 0.5 && fill.a > 0.0;
                 bool do_stroke = hw0 > 0.0 && edge.a > 0.0;
                 if (!do_fill && !do_stroke) continue;
+                float n_seg = floor(ent.z + 0.5);
+                bool inside = ent.x < 0.0;
+                // Interior brick fast-path (no segments nearby)
+                if (n_seg < 0.5) {
+                    if (!do_fill || !inside) continue;
+                    float pxs = px_at(tq);
+                    float cover = 1.0;
+                    if (tq != tp) {
+                        float sd = abs(dot(N, rro + tq * rd - R));
+                        float sn = sqrt(max(1.0 - dn * dn, 1e-12));
+                        cover = clamp(1.5 - sd / (sn * pxs), 0.0, 1.0);
+                    }
+                    float a = fill.a * cover;
+                    if (a <= 0.0) continue;
+                    vec3 rgb = a * fill.rgb;
+                    float tt = tq;
+                    if (slab && u_fade > 0.0) {
+                        float sd = abs(dot(u_slab.xyz, rro + tt * rd) - s_mid);
+                        float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
+                        a *= f;
+                        rgb *= f;
+                    }
+%(emit_fast)s
+                    continue;
+                }
                 float pxs = px_at(home ? tq : 0.5 * (t_in + t_out));
                 // (off the plane, in a slab: covered by the distance to it, on
                 // the screen; edge-on cuts at least a pixel wide)
@@ -471,13 +521,11 @@ void main() {
                 float sR = dot(u_slab.xyz, R);
                 float aux = dot(u_slab.xyz, UX);
                 float auy = dot(u_slab.xyz, UY);
-                bool inside = ent.x < 0.0;
                 float d2p = 1e30;
                 float dray = 1e30;
                 float tray = 0.0;
                 bool ray_at = false;
                 float seg0 = floor(ent.y + 0.5);
-                float n_seg = floor(ent.z + 0.5);
                 // the segments are sorted by distance from the reference
                 // point: past rq, none can change the result. The fill: a
                 // crossing of p -> ref, or within the antialiasing of p. The
@@ -499,9 +547,14 @@ void main() {
                 // (float32 rounding of the order)
                 rq += 1e-5 * length(u_b);
                 float rq2 = rq * rq;
+                float srow = floor(seg0 * u_tex_inv.x);
+                float scol = seg0 - srow * u_tex_shape.x;
+                vec2 suv = (vec2(scol, srow) + 0.5) * u_tex_inv;
                 for (int k = 0; k < 1048576; k++) {
                     if (float(k) >= n_seg) break;
-                    vec4 ab = fetch(seg0 + float(k));
+                    vec4 ab = texture2D(u_data, suv);
+                    suv.x += u_tex_inv.x;
+                    if (suv.x >= 1.0) { suv.x -= 1.0; suv.y += u_tex_inv.y; }
                     vec2 a = ab.xy;
                     vec2 b = ab.zw;
                     vec2 ev = b - a;
@@ -584,43 +637,12 @@ void main() {
                     a *= f;
                     rgb *= f;
                 }
-                if (ordered) {
-                    acc.rgb += (1.0 - acc.a) * rgb;
-                    acc.a += (1.0 - acc.a) * a;
-                    t_hit = min(t_hit, tt);
-                    opaque = acc.a > 0.998;
-                    continue;
-                }
-                // insert by depth (ties: the shape on top first)
-                int j = nk;
-                for (int jj = 0; jj < MAX_K; jj++) {
-                    if (j <= 0) break;
-                    if (!(tk[j - 1] > tt || (tk[j - 1] == tt && sk[j - 1] < shape)))
-                        break;
-                    col[j] = col[j - 1];
-                    tk[j] = tk[j - 1];
-                    sk[j] = sk[j - 1];
-                    j--;
-                }
-                col[j] = vec4(rgb, a);
-                tk[j] = tt;
-                sk[j] = shape;
-                nk++;
-                if (nk > MAX_K) {
-                    // full: the farthest two as one (the last under the other)
-                    col[MAX_K - 1] += (1.0 - col[MAX_K - 1].a) * col[MAX_K];
-                    nk = MAX_K;
-                }
+%(emit_hit)s
             }
         }
 
         // composite
-        for (int i = 0; i < MAX_K; i++) {
-            if (i >= nk) break;
-            acc.rgb += (1.0 - acc.a) * col[i].rgb;
-            acc.a += (1.0 - acc.a) * col[i].a;
-            t_hit = min(t_hit, tk[i]);
-        }
+%(composite_hits)s
         if (acc.a > 0.998 || t_out >= t1) break;
         if (tm.x <= tm.y && tm.x <= tm.z) {
             c.x += st.x;
@@ -645,6 +667,237 @@ void main() {
     }
 }
 """
+
+
+_SORT_DECL = """\
+    vec4 col[MAX_K + 1];
+    float tk[MAX_K + 1];
+    float sk[MAX_K + 1];"""
+
+_EMIT_SORTED = """\
+                if (ordered) {
+                    acc.rgb += (1.0 - acc.a) * rgb;
+                    acc.a += (1.0 - acc.a) * a;
+                    t_hit = min(t_hit, tt);
+                    opaque = acc.a > 0.998;
+                    continue;
+                }
+                int j = nk;
+                for (int jj = 0; jj < MAX_K; jj++) {
+                    if (j <= 0) break;
+                    if (!(tk[j - 1] > tt || (tk[j - 1] == tt && sk[j - 1] < shape)))
+                        break;
+                    col[j] = col[j - 1];
+                    tk[j] = tk[j - 1];
+                    sk[j] = sk[j - 1];
+                    j--;
+                }
+                col[j] = vec4(rgb, a);
+                tk[j] = tt;
+                sk[j] = shape;
+                nk++;
+                if (nk > MAX_K) {
+                    col[MAX_K - 1] += (1.0 - col[MAX_K - 1].a) * col[MAX_K];
+                    nk = MAX_K;
+                }"""
+
+_COMPOSITE_SORTED = """\
+        for (int i = 0; i < MAX_K; i++) {
+            if (i >= nk) break;
+            acc.rgb += (1.0 - acc.a) * col[i].rgb;
+            acc.a += (1.0 - acc.a) * col[i].a;
+            t_hit = min(t_hit, tk[i]);
+        }"""
+
+
+def _frag_code():
+    return _FRAG % {
+        'max_k': _MAX_K,
+        'row': _ROW,
+        'sort_decl': _SORT_DECL,
+        'emit_fast': _EMIT_SORTED,
+        'emit_hit': _EMIT_SORTED,
+        'composite_hits': _COMPOSITE_SORTED,
+    }
+
+
+# Unified fast quad path for parallel stacks (2D layers, 2D thin/thick
+# slices, and non-edge-on 3D stacks). Each small shape gets a tight quad;
+# its outline and stroke are evaluated in the fragment shader.
+_QUAD_VERT = """
+uniform mat4 u_mvp;
+uniform vec3 u_ux;        // stack plane x axis (unit, visual coords)
+uniform vec3 u_uy;        // stack plane y axis (unit, visual coords)
+uniform vec3 u_uz;        // stack plane normal (unit, visual coords)
+uniform float u_px;       // pixel size in data units (ortho / ref depth)
+uniform float u_depth_mode; // 0 = world z, 1 = flat 2D depth
+uniform float u_flat_depth;
+uniform float u_rank_bias; // tiny depth bias per draw-rank for exact coplanar AA
+uniform float u_min_cos;  // min |dot(rd, N)| for padding 3D tube strokes
+uniform vec4 u_slab;      // (lo, hi, fade, enabled) along stack axis (from base)
+uniform vec4 u_move;      // (dx, dy, dz, enabled)
+uniform vec3 u_eye;       // camera eye (relative to anchor), perspective only
+uniform float u_is_persp;
+uniform float u_px_per_w; // pixel size per unit clip w (perspective)
+attribute vec2 a_corner;  // (0,0), (1,0), (0,1), (1,1)
+attribute vec4 a_box;     // (xmin, ymin, xmax, ymax) relative to shape/brick org
+attribute vec4 a_org;     // (ox, oy, z_off, hw) relative to layer base
+attribute vec4 a_seg;     // (seg_start, n_seg, closed, moving)
+                          // closed: 0=open, 1=closed
+attribute vec4 a_fill;    // rgba
+attribute vec4 a_edge;    // rgba
+attribute float a_rank;   // draw rank in back-to-front order (0..N-1)
+varying vec2 v_p;
+varying vec4 v_fill;
+varying vec4 v_edge;
+varying vec4 v_seg;       // (seg_start, n_seg, hw, closed)
+varying float v_fade;
+varying float v_px;
+varying vec3 v_rdp;       // view ray direction in plane frame (3D mode)
+
+void main() {
+    float z = a_org.z;
+    float fade = 1.0;
+    if (u_slab.w > 0.5) {
+        float s_mid = 0.5 * (u_slab.x + u_slab.y);
+        float s_half = max(0.5 * (u_slab.y - u_slab.x), 1e-30);
+        fade = 1.0 - u_slab.z * clamp(abs(z - s_mid) / s_half, 0.0, 1.0);
+    }
+    float hw = a_org.w;
+    // Estimate pad from pixel size (tight for both ortho and perspective)
+    vec3 center_rel = (a_org.x + 0.5 * (a_box.x + a_box.z)) * u_ux
+        + (a_org.y + 0.5 * (a_box.y + a_box.w)) * u_uy + z * u_uz;
+    float px_est = u_px;
+    if (u_is_persp > 0.5) {
+        float cw = (u_mvp * vec4(center_rel, 1.0)).w;
+        px_est = max(u_px_per_w * abs(cw), 1e-30);
+    }
+    float pad = (a_seg.y > 0.5 && hw > 0.0 && a_edge.a > 0.0)
+        ? (hw / u_min_cos + 1.5 * px_est)
+        : (a_seg.y > 0.5 ? 1.5 * px_est : 0.0);
+    vec2 p = mix(a_box.xy - pad, a_box.zw + pad, a_corner);
+    vec3 pos = (a_org.x + p.x) * u_ux + (a_org.y + p.y) * u_uy
+        + z * u_uz;
+    if (u_move.w > 0.5 && a_seg.w > 0.5) pos += u_move.xyz;
+    vec4 clip = u_mvp * vec4(pos, 1.0);
+    if (u_depth_mode > 0.5) {
+        clip.z = u_flat_depth * clip.w;
+    } else if (u_rank_bias > 0.0) {
+        clip.z -= a_rank * u_rank_bias * clip.w;
+    }
+    gl_Position = clip;
+    v_p = p;
+    v_fill = a_fill;
+    v_edge = a_edge;
+    v_seg = vec4(a_seg.x, a_seg.y, hw, a_seg.z);
+    v_fade = fade;
+    v_px = u_is_persp > 0.5 ? max(u_px_per_w * abs(clip.w), 1e-30) : u_px;
+    if (u_is_persp > 0.5) {
+        vec3 r = pos - u_eye;
+        v_rdp = vec3(dot(r, u_ux), dot(r, u_uy), dot(r, u_uz));
+    } else {
+        v_rdp = u_eye;  // pre-projected ortho ray dir in plane frame
+    }
+}
+"""
+
+_QUAD_FRAG = (
+    f'#define MAX_SEGMENTS {_DIRECT_MAX_SEG}\n'
+    """
+uniform sampler2D u_segs;
+uniform vec2 u_tex_shape;
+uniform vec2 u_tex_inv;
+uniform float u_opacity;
+uniform float u_depth_mode;
+uniform float u_pass;  // 0=all(blend), 1=opaque(depth_write), 2=fringe/translucent(blend)
+uniform vec4 u_clip;   // framebuffer clip rect (x0, y0, x1, y1)
+varying vec2 v_p;
+varying vec4 v_fill;
+varying vec4 v_edge;
+varying vec4 v_seg;    // (seg_start, n_seg, hw, closed)
+varying float v_fade;
+varying float v_px;
+varying vec3 v_rdp;
+
+void main() {
+    if (any(lessThan(gl_FragCoord.xy, u_clip.xy))
+        || any(greaterThan(gl_FragCoord.xy, u_clip.zw))) discard;
+    float s0 = v_seg.x;
+    float n = v_seg.y;
+    float hw = v_seg.z;
+    bool do_fill = v_seg.w > 0.5 && v_fill.a > 0.0;
+    float px_s = v_px;
+    float inv_px = 1.0 / px_s;
+    float fade = v_fade;
+    bool do_stroke = hw > 0.0 && v_edge.a > 0.0;
+    if (n < 0.5 || (!do_fill && !do_stroke)) discard;
+    float row = floor(s0 * u_tex_inv.x);
+    float col = s0 - row * u_tex_shape.x;
+    float ux = (col + 0.5) * u_tex_inv.x;
+    float uy = (row + 0.5) * u_tex_inv.y;
+    float px = v_p.x;
+    float py = v_p.y;
+    bool inside = false;
+    float d2 = 1e30;
+    // Orthogonal 2D rays use the distance already computed for fill coverage.
+    bool flat_view = u_depth_mode > 0.5;
+    vec3 rdp = flat_view ? vec3(0.0, 0.0, 1.0) : normalize(v_rdp);
+    float d2r = 1e30;
+    for (int k = 0; k < MAX_SEGMENTS; k++) {
+        if (float(k) >= n) break;
+        vec4 ae = texture2D(u_segs, vec2(ux, uy));
+        ux += u_tex_inv.x;
+        float dx = px - ae.x;
+        float dy = py - ae.y;
+        float ex = ae.z;
+        float ey = ae.w;
+        if (do_fill) {
+            if (((ae.y > py) != (ae.y + ey > py))
+                && ((ey > 0.0) ? (dx * ey < dy * ex) : (dx * ey > dy * ex))) {
+                inside = !inside;
+            }
+        }
+        float ee = max(ex * ex + ey * ey, 1e-30);
+        if (do_fill || (flat_view && do_stroke)) {
+            float t = clamp((dx * ex + dy * ey) / ee, 0.0, 1.0);
+            float vx = dx - t * ex;
+            float vy = dy - t * ey;
+            d2 = min(d2, vx * vx + vy * vy);
+        }
+        if (do_stroke && !flat_view) {
+            float re = rdp.x * ex + rdp.y * ey;
+            float den = ee - re * re;
+            float s = den > 1e-9 * ee
+                ? clamp((ex * dx + ey * dy - re * (rdp.x * dx + rdp.y * dy)) / den, 0.0, 1.0)
+                : 0.0;
+            float rx = dx - s * ex;
+            float ry = dy - s * ey;
+            float tr = -(rx * rdp.x + ry * rdp.y);
+            vec3 rv = vec3(rx + tr * rdp.x, ry + tr * rdp.y, tr * rdp.z);
+            d2r = min(d2r, dot(rv, rv));
+        }
+    }
+    float dd = sqrt(d2);
+    float fill_a = do_fill
+        ? v_fill.a * u_opacity * clamp(0.5 - (inside ? -dd : dd) * inv_px, 0.0, 1.0)
+        : 0.0;
+    float hwe = max(hw, 0.5 * px_s);
+    float edge_a = 0.0;
+    if (do_stroke) {
+        float ds = flat_view ? dd : sqrt(d2r);
+        edge_a = v_edge.a * u_opacity * min(hw / hwe, 1.0)
+            * clamp(0.5 - (ds - hwe) * inv_px, 0.0, 1.0);
+    }
+    float a = (edge_a + (1.0 - edge_a) * fill_a) * fade;
+    if (a <= 0.0) discard;
+    if (u_pass > 0.5 && u_pass < 1.5 && a < 1.0) discard;
+    if (u_pass > 1.5 && a >= 1.0) discard;
+    vec3 rgb = edge_a * v_edge.rgb + (1.0 - edge_a) * fill_a * v_fill.rgb;
+    float a_raw = edge_a + (1.0 - edge_a) * fill_a;
+    gl_FragColor = vec4(rgb / a_raw, a);
+}
+"""
+)
 
 
 def _rows(a):
@@ -1088,6 +1341,239 @@ def _moved(old, new, closed, tol):
     return np.vstack(out)
 
 
+def _balls(sh, ks, g0):
+    """A bounding ball around each of shapes ks (including stroke):
+    (center - g0, radius)."""
+    verts, lengths = flatten([sh['paths'][k] for k in ks])
+    out = np.zeros((len(ks), 4))
+    out[:, 3] = -1.0
+    ne = np.flatnonzero(lengths > 0)
+    if len(ne):
+        first = (np.cumsum(lengths) - lengths)[ne]
+        mid = 0.5 * (
+            np.minimum.reduceat(verts, first, axis=0)
+            + np.maximum.reduceat(verts, first, axis=0)
+        )
+        d2 = ((verts - np.repeat(mid, lengths[ne], axis=0)) ** 2).sum(1)
+        k = np.asarray(ks, np.int64)[ne]
+        out[ne, :3] = (
+            sh['o'][k]
+            + mid[:, :1] * sh['ux'][k]
+            + mid[:, 1:] * sh['uy'][k]
+            - g0
+        )
+        out[ne, 3] = np.sqrt(np.maximum.reduceat(d2, first)) + sh['hw'][k]
+    return out
+
+
+def _outlines(sh):
+    """Per shape: (vertex count, perimeter, in-plane width & height)."""
+    verts, lengths = flatten(sh['paths'])
+    per = np.zeros(len(lengths))
+    wh = np.zeros((len(lengths), 2))
+    ne = np.flatnonzero(lengths > 0)
+    if len(ne):
+        first = (np.cumsum(lengths) - lengths)[ne]
+        nxt = np.arange(1, len(verts) + 1)
+        nxt[first + lengths[ne] - 1] = first
+        diff = verts[nxt] - verts
+        edge = np.sqrt((diff * diff).sum(1))
+        per[ne] = np.add.reduceat(edge, first)
+        wh[ne] = np.maximum.reduceat(verts, first) - np.minimum.reduceat(
+            verts, first
+        )
+    return lengths, per, wh
+
+
+def _estimate_texels(sh, outlines, grid):
+    """Closed-form estimate of brick list texels for sizing the grid once."""
+    lengths, per, wh = outlines
+    b, hw = grid['b'], sh['hw']
+    reach = hw + grid['margin']
+    k = grid['stack']
+    if k is None:
+        k = int(np.argmin(b))
+    o2 = [i for i in range(3) if i != k]
+    rho = reach + 0.5 * float(np.linalg.norm(b[o2]))
+    box = (wh[:, 0] + 2 * rho) * (wh[:, 1] + 2 * rho)
+    if grid['stack'] is not None:
+        deep = 1.0 + 2.0 * np.minimum(hw + grid['kmargin'], reach) / b[k]
+        unit = float(np.prod(b[o2])) / deep
+        around = 2 * rho * per
+        end = np.pi * rho**2
+        inner = wh.prod(1)
+    else:
+        unit = float(np.prod(b))
+        around = np.pi * rho**2 * per
+        end = 4 / 3 * np.pi * rho**3
+        thick = (np.abs(np.cross(sh['ux'], sh['uy'])) * b).sum(1)
+        inner = wh.prod(1) * thick
+        box = box * np.maximum(2 * rho, thick)
+    segs = around + lengths * end
+    ents = np.minimum(around + end + np.where(sh['closed'], inner, 0.0), box)
+    return float(((segs + 2 * ents) / unit).sum())
+
+
+def _pack_rows_no_wrap(segs, starts, counts, width):
+    """Pack each shape's contiguous segment run into one texture row."""
+    ends = np.cumsum(counts)
+    row_ends = []
+    last = 0
+    while last < len(ends):
+        used = ends[last - 1] if last else 0
+        last = int(np.searchsorted(ends, used + width, side='right'))
+        row_ends.append(last)
+    if len(row_ends) * width > _MAX_TEXELS:
+        return None
+    out = np.zeros((len(row_ends), width, 4), np.float32)
+    new_starts = np.empty(len(counts), np.float32)
+    i = 0
+    for row, end in enumerate(row_ends):
+        src = starts[i]
+        data = segs[src : ends[end - 1]]
+        out[row, : len(data)] = data
+        new_starts[i:end] = starts[i:end] - src + row * width
+        i = end
+    return out, new_starts
+
+
+def _direct_build(sh, stack_k, base_pt=None):
+    """Build direct tight-AABB quad data for a parallel stack of small shapes.
+
+    Returns dict or None if any shape exceeds _DIRECT_MAX_SEG or has duplicate
+    bridge edges (holes) — those use the brick grid instead.
+    """
+    n_s = len(sh['paths'])
+    if not n_s:
+        return None
+    if any(len(path) > _DIRECT_MAX_SEG for path in sh['paths']):
+        return None
+    verts, lengths = flatten(sh['paths'])
+    if not len(verts):
+        return None
+    closed = sh['closed']
+    kind = edge_kinds(verts, lengths, closed)
+    if np.any(kind == 1.0):
+        return None
+
+    ux = sh['ux'][0]
+    uy = sh['uy'][0]
+    if not (np.all(sh['ux'] == ux) and np.all(sh['uy'] == uy)):
+        return None
+    nrm = np.cross(ux, uy)
+    o_all = sh['o']
+    center_layer = base_pt is None
+    if center_layer:
+        base_pt = (o_all.min(0) + o_all.max(0)) / 2
+    rel_o = o_all - base_pt
+    z_off = rel_o @ nrm
+    ox_base = rel_o @ ux
+    oy_base = rel_o @ uy
+
+    first = np.cumsum(lengths) - lengths
+    ne = np.flatnonzero(lengths > 0)
+    lo2 = np.zeros((n_s, 2), np.float64)
+    hi2 = np.zeros((n_s, 2), np.float64)
+    if len(ne):
+        lo2[ne] = np.minimum.reduceat(verts, first[ne], axis=0)
+        hi2[ne] = np.maximum.reduceat(verts, first[ne], axis=0)
+    mid2 = 0.5 * (lo2 + hi2)
+    # Store shape segments relative to shape center mid2 (exact far from origin!)
+    box = np.hstack([lo2 - mid2, hi2 - mid2]).astype(np.float32)
+
+    # Check total in-plane span for float32 guard
+    w_lo = np.column_stack([ox_base + lo2[:, 0], oy_base + lo2[:, 1]])
+    w_hi = np.column_stack([ox_base + hi2[:, 0], oy_base + hi2[:, 1]])
+    lo, hi = w_lo.min(0), w_hi.max(0)
+    footprint = (w_hi - w_lo + 2 * sh['hw'][:, None]).prod(1)
+    area = float(np.prod(hi - lo))
+    center = (lo + hi) / 2 if center_layer else np.zeros(2)
+    base_pt = base_pt + center[0] * ux + center[1] * uy
+    span_xy = 2 * float(np.max(np.maximum(abs(lo - center), abs(hi - center))))
+    ox = ox_base + mid2[:, 0] - center[0]
+    oy = oy_base + mid2[:, 1] - center[1]
+    # Build segments (ax, ay, ex, ey) relative to shape center
+    sid = np.repeat(np.arange(n_s, dtype=np.int64), lengths)
+    n_v = len(verts)
+    nxt = np.arange(1, n_v + 1, dtype=np.int64)
+    last = first + lengths - 1
+    nz = lengths > 0
+    nxt[last[nz]] = first[nz]
+    e_idx = np.flatnonzero(kind > 1.5)
+    s_sid = sid[e_idx]
+    a_loc = verts[e_idx] - mid2[s_sid]
+    b_loc = verts[nxt[e_idx]] - mid2[s_sid]
+    segs = np.hstack([a_loc, b_loc - a_loc]).astype(np.float32)
+    counts = np.bincount(s_sid, minlength=n_s).astype(np.int64)
+    starts = np.cumsum(counts) - counts
+
+    if len(segs) > _MAX_TEXELS - _TEX_WIDTH:
+        return None
+    width = min(_TEX_WIDTH, 1 << max(0, len(segs) - 1).bit_length())
+    packed = _pack_rows_no_wrap(segs, starts, counts, width)
+    if packed is None:
+        return None
+    tex_arr, tex_starts = packed
+    # Direct quads determine fill parity by casting to infinity.
+    org = np.column_stack(
+        [ox, oy, z_off.astype(np.float32), sh['hw'].astype(np.float32)]
+    ).astype(np.float32)
+    seg_attr = np.column_stack(
+        [
+            tex_starts,
+            counts.astype(np.float32),
+            closed.astype(np.float32),
+            np.zeros(n_s, np.float32),
+        ]
+    ).astype(np.float32)
+    fill = np.asarray(sh['fill'], np.float32)
+    edge = np.asarray(sh['edge'], np.float32)
+    # Sort keys for both camera directions (+nrm / -nrm), keeping shape_id order
+    # ascending within each plane.
+    shape_id = np.arange(n_s, dtype=np.int64)
+    order_pos = np.lexsort(
+        (shape_id, z_off)
+    )  # looking along -nrm: small z first
+    order_neg = np.lexsort(
+        (shape_id, -z_off)
+    )  # looking along +nrm: large z first
+    z_pos = z_off[order_pos]
+    z_neg = -z_off[order_neg]
+    rank = np.empty(n_s, np.float32)
+    rank[order_pos] = np.arange(n_s, dtype=np.float32)
+    # Check if any opaque shapes exist (for 2-pass early-Z)
+    is_opaque = (closed & (fill[:, 3] >= 1.0)) | (
+        (sh['hw'] > 0) & (edge[:, 3] >= 1.0)
+    )
+    has_opaque = bool(np.any(is_opaque))
+    # Check if any two shapes share the same plane (need rank tie-break bias)
+    has_coplanar = bool(len(z_off) > 1 and np.any(np.diff(z_pos) == 0))
+    return {
+        'n': n_s,
+        'ux': ux.astype(np.float32),
+        'uy': uy.astype(np.float32),
+        'uz': nrm.astype(np.float32),
+        'base_pt': base_pt,
+        'stack_k': stack_k,
+        'span_xy': span_xy,
+        'overdraw': float(footprint.sum()) / area if area else 0.0,
+        'box': box,
+        'org': org,
+        'seg': seg_attr,
+        'fill': fill,
+        'edge': edge,
+        'rank': rank,
+        'is_opaque': is_opaque,
+        'has_opaque': has_opaque,
+        'has_coplanar': has_coplanar,
+        'order_pos': order_pos.astype(np.uint32),
+        'order_neg': order_neg.astype(np.uint32),
+        'z_pos': z_pos,
+        'z_neg': z_neg,
+        'tex_arr': tex_arr,
+    }
+
+
 def _aabb(sh, ks):
     """Bounding boxes (3D) of shapes ks (lo, hi: (n, 6)) and their points."""
     ks = np.asarray(ks, np.int64)
@@ -1144,10 +1630,14 @@ def _build_all(sh, grid, ks):
 
 
 class ShapesBricksVisual(Visual):
-    """Shapes in any planes, ray-traced through 3D bricks (prototype)."""
+    """Shapes in any planes, ray-traced through 3D bricks (experimental).
+
+    Small shapes in a parallel stack can draw directly through a quad shader.
+    Large shapes, crossing planes and edge-on views use the brick grid.
+    """
 
     def __init__(self) -> None:
-        super().__init__(vcode=_VERT, fcode=_FRAG % {'max_k': _MAX_K})
+        super().__init__(vcode=_VERT, fcode=_frag_code())
         self._corner_vbo = gloo.VertexBuffer(_box_template())
         self._draw_mode = 'triangles'
         p = self.shared_program
@@ -1158,7 +1648,10 @@ class ShapesBricksVisual(Visual):
         self._box = None
         self._sh = None
         self._grid = None
-        self.last_edit = None  # ('full' or 'incremental', bricks rebuilt)
+        self._bricks_dirty = False
+        self.last_edit = (
+            None  # (edit kind, number of shapes or bricks updated)
+        )
         self._cap = 0
         self._top = 0
         self._d = np.zeros((0, 4), np.float32)
@@ -1176,6 +1669,10 @@ class ShapesBricksVisual(Visual):
         p['u_slab_stack'] = 0.0
         self._move = None  # (shapes dragged, the latest shapes)
         self._settle_timer = None
+        # Direct draw path for parallel stacks
+        self._direct = None
+        self._direct_gpu = None
+        self._quad_prog = None
         self.freeze()
 
     # --- data
@@ -1209,30 +1706,164 @@ class ShapesBricksVisual(Visual):
         if self._try_move(sh):
             self.update()
             return
+        self._set_shapes(sh)
+
+    def _clear_bricks(self):
+        self._box = self._grid = None
+        self._d = self._bricks = np.empty((0, 4), np.float32)
+        for tex in (self._tex, self._tex_bricks, self._tex_coarse):
+            if tex is not None:
+                tex.delete()
+        self._tex = self._tex_bricks = self._tex_coarse = None
+
+    def _clear_direct_gpu(self):
+        if self._direct_gpu is not None:
+            for obj in self._direct_gpu.values():
+                if isinstance(
+                    obj, (gloo.Texture2D, gloo.VertexBuffer, gloo.IndexBuffer)
+                ):
+                    obj.delete()
+            self._direct_gpu = None
+
+    def _set_shapes(self, sh):
         self._end_move()
         if sh is None:
             self._n = 0
             self._sh = None
-            # (free the GPU memory: the next shapes rebuild it)
-            for tex in (self._tex, self._tex_bricks, self._tex_coarse):
-                if tex is not None:
-                    tex.delete()
-            self._tex = self._tex_bricks = self._tex_coarse = None
+            self._direct = None
+            self._clear_direct_gpu()
+            self._clear_bricks()
+            self._bricks_dirty = False
             self.update()
             return
+        # Small shapes in a parallel stack defer the brick grid until a
+        # view needs it.
+        stack = _stack(sh)
+        if stack is not None:
+            if self._try_direct_incremental(sh, stack):
+                self.update()
+                return
+            direct = _direct_build(sh, stack[0])
+            if direct is not None:
+                self._sh = sh
+                self._n = len(sh['paths'])
+                self._direct = direct
+                self._clear_direct_gpu()
+                self._clear_bricks()
+                self._bricks_dirty = True
+                self.last_edit = ('direct', self._n)
+                self.update()
+                return
+        # Otherwise (non-parallel/crossing, huge shapes, or hole bridges):
+        # build or update the brick grid.
         if not self._try_incremental(sh):
             self._full(sh)
+        self._bricks_dirty = False
+        self._clear_direct_gpu()
+        self._direct = None
         self.update()
 
-    # --- drags: shapes translated in their plane are drawn from the bricks
-    # they were built in, offset (in a grid one brick deep seen along it),
-    # until they stop moving
+    def _try_direct_incremental(self, sh, stack):
+        """Update colors and single-shape edits that fit the existing buffers."""
+        dr = self._direct
+        old = self._sh
+        if dr is None or old is None or stack[0] != dr['stack_k']:
+            return False
+        n = len(sh['paths'])
+        if n != dr['n']:
+            return False
+        if not all(
+            np.array_equal(sh[k], old[k])
+            for k in ('closed', 'hw', 'o', 'ux', 'uy')
+        ):
+            return False
+        changed = [
+            i
+            for i, (source, previous) in enumerate(
+                zip(sh['sources'], old['sources'], strict=True)
+            )
+            if source is None or source is not previous
+        ]
+        if len(changed) > 1:
+            return False
+        recolor_fill = np.flatnonzero(
+            np.any(sh['fill'] != old['fill'], axis=1)
+        )
+        recolor_edge = np.flatnonzero(
+            np.any(sh['edge'] != old['edge'], axis=1)
+        )
+        recolored = np.union1d(recolor_fill, recolor_edge)
+        if changed:
+            k = changed[0]
+            subset = _subset(sh, changed)
+            subset['fill'] = sh['fill'][changed]
+            subset['edge'] = sh['edge'][changed]
+            replacement = _direct_build(subset, stack[0], dr['base_pt'])
+            start, count = map(int, dr['seg'][k, :2])
+            if replacement is None or replacement['seg'][0, 1] != count:
+                return False
+            dr['span_xy'] = max(dr['span_xy'], replacement['span_xy'])
+            width = dr['tex_arr'].shape[1]
+            row, col = divmod(start, width)
+            data = replacement['tex_arr'].reshape(-1, 4)[:count]
+            if count:
+                dr['tex_arr'][row, col : col + count] = data
+                if self._direct_gpu is not None:
+                    self._direct_gpu['tex'].set_data(
+                        data[None], offset=(row, col)
+                    )
+            for attr in ('box', 'org'):
+                dr[attr][k] = replacement[attr][0]
+                if self._direct_gpu is not None:
+                    self._direct_gpu[f'a_{attr}'].set_subdata(
+                        np.repeat(dr[attr][k : k + 1], 4, axis=0),
+                        offset=4 * k,
+                    )
+            self._bricks_dirty = True
+        elif 'aabb' in old:
+            sh['aabb'] = old['aabb']
+        if not len(recolored):
+            self._sh = sh
+            self.last_edit = ('direct', len(changed))
+            return True
+        fill = np.asarray(sh['fill'], np.float32)
+        edge = np.asarray(sh['edge'], np.float32)
+        dr['fill'] = fill
+        dr['edge'] = edge
+        is_opaque = (sh['closed'] & (fill[:, 3] >= 1.0)) | (
+            (sh['hw'] > 0) & (edge[:, 3] >= 1.0)
+        )
+        dr['is_opaque'] = is_opaque
+        dr['has_opaque'] = bool(np.any(is_opaque))
+        if self._direct_gpu is not None:
+            gpu = self._direct_gpu
+            if len(recolor_fill):
+                gpu['a_fill'].set_data(np.repeat(fill, 4, axis=0))
+            if len(recolor_edge):
+                gpu['a_edge'].set_data(np.repeat(edge, 4, axis=0))
+            gpu['ibo_key'] = None
+        self._sh = sh
+        if self._grid is not None and not self._bricks_dirty:
+            self._write_shapes(recolored)
+        self.last_edit = ('direct', len(set(changed).union(recolored)))
+        return True
+
+    def _ensure_bricks(self):
+        """Build the brick grid lazily if the current layer deferred it."""
+        if self._bricks_dirty and self._sh is not None:
+            last_edit = self.last_edit
+            self._full(self._sh)
+            self._bricks_dirty = False
+            self.last_edit = last_edit
+            if self._move is not None:
+                self._flag(self._move['ids'], 1.0)
+
+    # --- drags: shapes translated in their plane are drawn from their
+    # existing quads/bricks offset by u_move until they stop moving
 
     def _try_move(self, sh):
-        old, grid = self._sh, self._grid
-        if sh is None or old is None or grid is None or not self._flat_view:
-            return False
-        if grid['stack'] != 2 or grid['n'][2] != 1:
+        old = self._sh
+        if sh is None or old is None or not self._flat_view:
             return False
         n = len(old['paths'])
         if len(sh['paths']) != n:
@@ -1246,6 +1877,37 @@ class ShapesBricksVisual(Visual):
             k for k in range(n) if sh['sources'][k] is not old['sources'][k]
         ]
         if not ids:
+            return False
+        dr = self._direct
+        grid = self._grid
+        if dr is not None and dr['stack_k'] == 2:
+            tol = 1e-5 * max(dr['span_xy'], 1.0)
+            d = None
+            for k in ids:
+                a, b = old['paths'][k], sh['paths'][k]
+                if len(a) != len(b) or not len(a):
+                    return False
+                dk = b[0] - a[0]
+                if d is None:
+                    d = dk
+                if np.abs(dk - d).max() > tol or np.abs(b - a - d).max() > tol:
+                    return False
+            d3 = d[0] * sh['ux'][ids[0]] + d[1] * sh['uy'][ids[0]]
+            if self._move is not None and self._move['ids'] != ids:
+                self._flag(self._move['ids'], 0.0)
+            self._flag(ids, 1.0)
+            self._move = {'ids': ids, 'latest': sh, 'd3': d3}
+            if self._settle_timer is None:
+                from vispy import app
+
+                self._settle_timer = app.Timer(
+                    interval=0.3, connect=self._settle, iterations=1
+                )
+            self._settle_timer.stop()
+            self._settle_timer.start()
+            self.last_edit = ('move', 0)
+            return True
+        if grid is None or grid['stack'] != 2 or grid['n'][2] != 1:
             return False
         # (float32 data: translations are exact to about 1e-7 of the
         # coordinates; the shapes are rebuilt exactly when they settle)
@@ -1274,7 +1936,7 @@ class ShapesBricksVisual(Visual):
             self._flag(self._move['ids'], 0.0)
         self._flag(ids, 1.0)
         self.shared_program['u_move'] = (*d3, 1.0)
-        self._move = {'ids': ids, 'latest': sh}
+        self._move = {'ids': ids, 'latest': sh, 'd3': d3}
         if self._settle_timer is None:
             from vispy import app
 
@@ -1288,9 +1950,21 @@ class ShapesBricksVisual(Visual):
 
     def _flag(self, ids, value):
         """Flag shapes ids as moving (1) or not (0)."""
-        tab = self._d[: 5 * self._cap].reshape(self._cap, 5, 4)
-        tab[ids, 0, 0] = value
-        self._upload(5 * min(ids), 5 * max(ids) + 5)
+        if self._grid is not None and not self._bricks_dirty and len(self._d):
+            tab = self._d[: _ROW * self._cap].reshape(self._cap, _ROW, 4)
+            tab[ids, 1, 0] = value
+            self._upload(_ROW * min(ids), _ROW * max(ids) + _ROW)
+        dr = self._direct
+        if dr is None:
+            return
+        if not np.any(dr['seg'][ids, 3] != value):
+            return
+        dr['seg'][ids, 3] = value
+        if self._direct_gpu is not None:
+            lo, hi = min(ids), max(ids) + 1
+            self._direct_gpu['a_seg'].set_subdata(
+                np.repeat(dr['seg'][lo:hi], 4, axis=0), offset=4 * lo
+            )
 
     def _end_move(self):
         if self._move is None:
@@ -1302,14 +1976,10 @@ class ShapesBricksVisual(Visual):
         self._move = None
 
     def _settle(self, event=None):
-        """Build the bricks of the shapes where they were dragged to."""
+        """Build the bricks/quads of the shapes where they were dragged to."""
         if self._move is None:
             return
-        sh = self._move['latest']
-        self._end_move()
-        if not self._try_incremental(sh):
-            self._full(sh)
-        self.update()
+        self._set_shapes(self._move['latest'])
 
     def _full(self, sh):
         all_k = np.arange(len(sh['paths']))
@@ -1318,22 +1988,21 @@ class ShapesBricksVisual(Visual):
         stack = _stack(sh)
         cap = n_s + max(64, n_s // 4)
 
-        def texels(outs, scale=1.0):
+        def texels(outs):
             lists = sum(len(o['segs']) + 2 * len(o['ent'][0]) for o in outs)
-            return 5 * cap + scale * lists
+            return _ROW * cap + lists
 
-        # (within the budget: else coarser bricks, as large shapes are
-        # listed in every brick they cover; sized from every few shapes, as
-        # the lists add up over the shapes, then built once)
-        sample = all_k[:: max(n_s // _SAMPLE, 1)]
+        # Closed-form texel estimate: size the grid once without sampling
+        # trial builds; retry coarser only if the actual build exceeded budget.
+        outlines = _outlines(sh)
         levels = 1.5 ** np.arange(12)
         for coarsen in levels:
             grid = make_grid(
                 v3, sh['hw'], stack=stack, n_edges=len(v3), coarsen=coarsen
             )
-            if len(sample) < n_s and coarsen < levels[-1]:
-                part = [o for o, _ in _build_all(sh, grid, sample)]
-                if texels(part, n_s / len(sample)) * 1.5 > _MAX_TEXELS:
+            if coarsen < levels[-1]:
+                lists = _estimate_texels(sh, outlines, grid)
+                if (_ROW * cap + lists) * 1.5 > _MAX_TEXELS:
                     continue
             chunks = _build_all(sh, grid, all_k)
             need = texels([o for o, _ in chunks])
@@ -1343,59 +2012,73 @@ class ShapesBricksVisual(Visual):
         self._grid = grid
         self._sh = sh
         self._cap = cap
-        self._top = 5 * self._cap
+        self._top = _ROW * self._cap
         rows = -(-int(need * 1.5) // _TEX_WIDTH) + 1
         self._d = np.zeros((rows * _TEX_WIDTH, 4), np.float32)
         self._bricks = np.zeros((n[2] * n[1] * n[0], 4), np.float32)
         self._write_shapes(np.arange(n_s), upload=False)
         for out, rect in chunks:
             self._append(out, rect, upload=False)
-        p = self.shared_program
         self._tex = gloo.Texture2D(
             self._d.reshape(rows, _TEX_WIDTH, 4),
             internalformat='rgba32f',
             interpolation='nearest',
         )
-        p['u_data'] = self._tex
-        p['u_tex_shape'] = (_TEX_WIDTH, rows)
         bricks = _rows(self._bricks)
         self._tex_bricks = gloo.Texture2D(
             bricks,
             internalformat='rgba32f',
             interpolation='nearest',
         )
-        p['u_bricks'] = self._tex_bricks
-        p['u_bricks_shape'] = bricks.shape[1::-1]
         self._tex_coarse = None
         self._upload_coarse()
+        self._sync_march_uniforms(
+            self.shared_program, rows, bricks.shape[1::-1]
+        )
+        self._box = (grid['g0'], grid['g0'] + n * grid['b'])
+        self._n = n_s
+        self.last_edit = ('full', len(self._bricks))
+
+    def _sync_march_uniforms(self, p, data_rows, bricks_shape):
+        grid = self._grid
+        n = grid['n']
+        p['u_data'] = self._tex
+        p['u_tex_shape'] = (_TEX_WIDTH, data_rows)
+        p['u_tex_inv'] = (1.0 / _TEX_WIDTH, 1.0 / data_rows)
+        p['u_bricks'] = self._tex_bricks
+        p['u_bricks_shape'] = bricks_shape
+        p['u_bricks_inv'] = (1.0 / bricks_shape[0], 1.0 / bricks_shape[1])
+        p['u_coarse'] = self._tex_coarse
+        cs = self._tex_coarse.shape[1::-1]
+        p['u_coarse_shape'] = cs
+        p['u_coarse_inv'] = (1.0 / cs[0], 1.0 / cs[1])
+        p['u_nc'] = (-(-n // 4)).astype(np.float32)
         p['u_margin'] = float(grid['margin'])
         p['u_b'] = grid['b'].astype(np.float32)
         k = grid['stack']
         p['u_stack'] = (
             (0.0, 0.0, 0.0, 0.0) if k is None else (*np.eye(3)[k], 1.0)
         )
-        p['u_hw_max'] = float(sh['hw'].max(initial=0.0))
+        p['u_hw_max'] = float(self._sh['hw'].max(initial=0.0))
         p['u_n'] = n.astype(np.float32)
-        self._box = (grid['g0'], grid['g0'] + n * grid['b'])
-        self._n = n_s
-        self.last_edit = ('full', len(self._bricks))
 
     def _write_shapes(self, ks, upload=True):
         ks = np.asarray(ks, np.int64)
         if not len(ks):
             return
         sh = self._sh
-        tab = self._d[: 5 * self._cap].reshape(self._cap, 5, 4)
-        tab[ks, 0, :3] = 0
-        tab[ks, 0, 3] = sh['hw'][ks]
-        tab[ks, 1, :3] = sh['ux'][ks]
-        tab[ks, 1, 3] = sh['closed'][ks]
-        tab[ks, 2, :3] = sh['uy'][ks]
-        tab[ks, 2, 3] = 0
-        tab[ks, 3] = sh['fill'][ks]
-        tab[ks, 4] = sh['edge'][ks]
+        tab = self._d[: _ROW * self._cap].reshape(self._cap, _ROW, 4)
+        tab[ks, 0] = _balls(sh, ks, self._grid['g0'])
+        tab[ks, 1, :3] = 0
+        tab[ks, 1, 3] = sh['hw'][ks]
+        tab[ks, 2, :3] = sh['ux'][ks]
+        tab[ks, 2, 3] = sh['closed'][ks]
+        tab[ks, 3, :3] = sh['uy'][ks]
+        tab[ks, 3, 3] = 0
+        tab[ks, 4] = sh['fill'][ks]
+        tab[ks, 5] = sh['edge'][ks]
         if upload:
-            self._upload(5 * int(ks.min()), 5 * int(ks.max()) + 5)
+            self._upload(_ROW * int(ks.min()), _ROW * int(ks.max()) + _ROW)
 
     def _upload(self, lo, hi):
         r0, r1 = lo // _TEX_WIDTH, (hi - 1) // _TEX_WIDTH + 1
@@ -1459,7 +2142,6 @@ class ShapesBricksVisual(Visual):
             self._bricks[ent_brick[run], 0] = o_ent + 2 * run
             self._bricks[ent_brick[run], 1] = counts
             if k is not None:
-                # the range of the planes of its shapes
                 self._bricks[ent_brick[run], 2] = np.minimum.reduceat(off, run)
                 self._bricks[ent_brick[run], 3] = np.maximum.reduceat(off, run)
         if upload and end > o_seg:
@@ -1485,12 +2167,14 @@ class ShapesBricksVisual(Visual):
             p['u_coarse'] = self._tex_coarse
         else:
             self._tex_coarse.set_data(coarse)
-        p['u_coarse_shape'] = coarse.shape[1::-1]
+        cs = coarse.shape[1::-1]
+        p['u_coarse_shape'] = cs
+        p['u_coarse_inv'] = (1.0 / cs[0], 1.0 / cs[1])
         p['u_nc'] = nc.astype(np.float32)
 
     def _try_incremental(self, sh):
         old = self._sh
-        if old is None or self._grid is None:
+        if old is None or self._grid is None or self._bricks_dirty:
             return False
         n_old, n = len(old['paths']), len(sh['paths'])
         if n not in (n_old, n_old + 1) or n > self._cap:
@@ -1614,6 +2298,264 @@ class ShapesBricksVisual(Visual):
         self.last_edit = ('incremental', n_b)
         return True
 
+    # --- direct draw
+
+    def _direct_fits(self, fb_to_vis, px, opacity):
+        """Check whether the current view & gl state can use the fast quad
+        path; returns clip rect (x0, y0, x1, y1) or None."""
+        dr = self._direct
+        if dr is None:
+            return None
+        if self._flat_view and dr['stack_k'] != 2:
+            return None
+        # Extreme zoom on a giant-span layer: use exact brick-anchor ray march
+        if not np.isfinite(px) or px <= 0 or dr['span_xy'] * 1e-6 > px:
+            return None
+        slab = self._slab
+        if slab is not None and abs(float(slab[0] @ dr['uz'])) < 0.9999:
+            return None
+        # In 3D, check viewing angle isn't nearly edge-on (exact 3D tubes)
+        if not self._flat_view:
+            if (
+                dr['n'] >= 512
+                and dr['overdraw'] > _DIRECT_MAX_OVERDRAW
+                and (opacity < 1 or not dr['has_opaque'])
+            ):
+                return None
+            # Differentiate the inverse projection at the layer origin to
+            # get the ray through the stack, for either camera projection.
+            d = fb_to_vis[:3, 2] - fb_to_vis[3, 2] * dr['base_pt']
+            if abs(float(d @ dr['uz'])) < _DIRECT_MIN_COS * np.linalg.norm(d):
+                return None
+        clip = (-1e30, -1e30, 1e30, 1e30)
+        for f in [*self._vshare.filters, *self._filters]:
+            if isinstance(f, Alpha):
+                continue
+            if isinstance(f, PickingFilter) and not f.enabled:
+                continue
+            if isinstance(f, PlanesClipper) and not len(f.clipping_planes):
+                continue
+            if isinstance(f, Clipper):
+                b = f.bounds
+                c = f.transform.imap([[b.left, b.bottom], [b.right, b.top]])
+                c = np.asarray(c, np.float64)[:, :2]
+                if not np.all(np.isfinite(c)):
+                    return None
+                clip = (*c.min(0), *c.max(0))
+                continue
+            return None
+        state = self._vshare.gl_state
+        if not state.get('depth_test', True):
+            return None
+        func = state.get('blend_func')
+        if func is None:
+            blended = state.get('preset') == 'translucent'
+        else:
+            blended = (
+                bool(state.get('blend'))
+                and tuple(func[:2]) == ('src_alpha', 'one_minus_src_alpha')
+                and state.get('blend_equation', 'func_add') == 'func_add'
+            )
+        return clip if blended else None
+
+    def _ensure_direct_gpu(self):
+        if self._direct_gpu is not None:
+            return self._direct_gpu
+        dr = self._direct
+        n = dr['n']
+        tex = gloo.Texture2D(
+            dr['tex_arr'], internalformat='rgba32f', interpolation='nearest'
+        )
+        gpu = {
+            'tex': tex,
+            'tex_shape': dr['tex_arr'].shape[1::-1],
+            'a_corner': gloo.VertexBuffer(np.tile(_QUAD_CORNERS, (n, 1))),
+            'a_box': gloo.VertexBuffer(np.repeat(dr['box'], 4, axis=0)),
+            'a_org': gloo.VertexBuffer(np.repeat(dr['org'], 4, axis=0)),
+            'a_seg': gloo.VertexBuffer(np.repeat(dr['seg'], 4, axis=0)),
+            'a_fill': gloo.VertexBuffer(np.repeat(dr['fill'], 4, axis=0)),
+            'a_edge': gloo.VertexBuffer(np.repeat(dr['edge'], 4, axis=0)),
+            'a_rank': gloo.VertexBuffer(np.repeat(dr['rank'], 4, axis=0)),
+            'ibo_key': None,
+        }
+        self._direct_gpu = gpu
+        return gpu
+
+    def _draw_direct(
+        self, vis_to_fb, fb_to_render, *, px, opacity, clip, flat_depth
+    ):
+        dr = self._direct
+        gpu = self._ensure_direct_gpu()
+        ux, uy, uz = (
+            dr['ux'].astype(np.float64),
+            dr['uy'].astype(np.float64),
+            dr['uz'].astype(np.float64),
+        )
+        base_pt = dr['base_pt']
+        # Use base_pt as the float64 anchor for zero precision loss
+        to_base = np.eye(4)
+        to_base[:3, 3] = base_pt
+        vis_to_render = fb_to_render @ vis_to_fb
+        mvp = (vis_to_render @ to_base).T.astype(np.float32)
+
+        # Camera ray direction & perspective detection
+        # Project clip-space center at z=-1 and z=+1 back to visual coords
+        inv_mvp = np.linalg.inv(vis_to_render)
+        c_near = inv_mvp @ np.array([0.0, 0.0, -1.0, 1.0])
+        c_far = inv_mvp @ np.array([0.0, 0.0, 1.0, 1.0])
+        is_persp = abs(float(inv_mvp[3, 2])) > 1e-12 and not self._flat_view
+        if self._flat_view:
+            view_dir = np.array([0.0, 0.0, 1.0])
+            eye_rel = view_dir
+            px_per_w = px
+            min_cos = 1.0
+        elif is_persp:
+            # The eye is the common point of the clip-space rays.
+            eye_h = inv_mvp[:, 2]
+            eye = eye_h[:3] / eye_h[3]
+            n0 = c_near[:3] / c_near[3]
+            f0 = c_far[:3] / c_far[3]
+            view_dir = f0 - n0
+            view_dir /= np.linalg.norm(view_dir) or 1.0
+            eye_rel = (eye - base_pt).astype(np.float32)
+            # Pixel size per unit clip w
+            cw0 = float((vis_to_render @ np.r_[base_pt, 1.0])[3])
+            px_per_w = px / max(abs(cw0), 1e-30)
+            min_cos = max(float(abs(view_dir @ uz)) * 0.5, _DIRECT_MIN_COS)
+        else:
+            n0 = c_near[:3] / c_near[3]
+            f0 = c_far[:3] / c_far[3]
+            view_dir = f0 - n0
+            view_dir /= np.linalg.norm(view_dir) or 1.0
+            eye_rel = np.array(
+                [view_dir @ ux, view_dir @ uy, view_dir @ uz], np.float32
+            )
+            px_per_w = px
+            min_cos = max(abs(float(view_dir @ uz)), _DIRECT_MIN_COS)
+
+        # Slice range (along stack normal) for fast O(log N) slab culling
+        slab = self._slab
+        if slab is not None:
+            s_axis, s_lo, s_hi, s_fade = slab
+            s_sign = float(s_axis @ uz)
+            z_base_s = float(base_pt @ uz)
+            r0 = s_sign * s_lo - z_base_s
+            r1 = s_sign * s_hi - z_base_s
+            z_lo, z_hi = min(r0, r1), max(r0, r1)
+            u_slab = (z_lo, z_hi, s_fade, float(s_fade > 0))
+        else:
+            z_lo, z_hi, s_fade = -1e30, 1e30, 0.0
+            u_slab = (0.0, 0.0, 0.0, 0.0)
+
+        use_pos = float(view_dir @ uz) < 0.0
+        order = dr['order_pos' if use_pos else 'order_neg']
+        if slab is None:
+            i0, i1 = 0, len(order)
+        else:
+            zs = dr['z_pos' if use_pos else 'z_neg']
+            lower, upper = (z_lo, z_hi) if use_pos else (-z_hi, -z_lo)
+            i0 = int(np.searchsorted(zs, lower, 'left'))
+            i1 = int(np.searchsorted(zs, upper, 'right'))
+        if i0 >= i1:
+            return
+
+        # Build / cache index buffers for the active slice [i0:i1]
+        use_2pass = (
+            dr['has_opaque']
+            and opacity == 1.0
+            and (slab is None or s_fade <= 0.0)
+            and not self._flat_view
+            and (i1 - i0) >= 8
+        )
+        # Key includes whether slice changed
+        key = (use_pos, i0, i1, use_2pass)
+        if gpu['ibo_key'] != key:
+            sub = order[i0:i1]
+            gpu['ibo_btf'] = gloo.IndexBuffer(
+                (sub[:, None] * 4 + _QUAD_TRIS).reshape(-1)
+            )
+            if use_2pass:
+                ftb = sub[::-1]
+                opq = ftb[dr['is_opaque'][ftb]]
+                gpu['ibo_opq'] = (
+                    gloo.IndexBuffer(
+                        (opq[:, None] * 4 + _QUAD_TRIS).reshape(-1)
+                    )
+                    if len(opq)
+                    else None
+                )
+            else:
+                gpu['ibo_opq'] = None
+            gpu['ibo_key'] = key
+
+        if self._quad_prog is None:
+            self._quad_prog = gloo.Program(_QUAD_VERT, _QUAD_FRAG)
+        p = self._quad_prog
+        tw, th = gpu['tex_shape']
+        p['u_segs'] = gpu['tex']
+        p['u_tex_shape'] = (tw, th)
+        p['u_tex_inv'] = (1.0 / tw, 1.0 / th)
+        p['a_corner'] = gpu['a_corner']
+        p['a_box'] = gpu['a_box']
+        p['a_org'] = gpu['a_org']
+        p['a_seg'] = gpu['a_seg']
+        p['a_fill'] = gpu['a_fill']
+        p['a_edge'] = gpu['a_edge']
+        p['a_rank'] = gpu['a_rank']
+        p['u_mvp'] = mvp
+        p['u_ux'] = dr['ux']
+        p['u_uy'] = dr['uy']
+        p['u_uz'] = dr['uz']
+        p['u_px'] = px
+        p['u_px_per_w'] = px_per_w
+        p['u_is_persp'] = float(is_persp)
+        p['u_eye'] = eye_rel
+        p['u_min_cos'] = min_cos
+        p['u_depth_mode'] = float(self._flat_view)
+        p['u_flat_depth'] = flat_depth
+        p['u_rank_bias'] = (
+            1e-5 / max(dr['n'], 1)
+            if (use_2pass and dr['has_coplanar'])
+            else 0.0
+        )
+        p['u_slab'] = u_slab
+        p['u_move'] = (
+            (0.0, 0.0, 0.0, 0.0)
+            if self._move is None
+            else (*self._move['d3'], 1.0)
+        )
+        p['u_opacity'] = opacity
+        p['u_clip'] = clip
+
+        if use_2pass and gpu['ibo_opq'] is not None:
+            p['u_pass'] = 1.0
+            with self.update_gl_state(
+                blend=False,
+                depth_test=True,
+                depth_mask=True,
+                cull_face=False,
+                depth_func='less',
+            ):
+                self._configure_gl_state()
+                p.draw('triangles', gpu['ibo_opq'])
+            p['u_pass'] = 2.0
+        else:
+            p['u_pass'] = 0.0
+        with self.update_gl_state(
+            blend=True,
+            blend_func=(
+                'src_alpha',
+                'one_minus_src_alpha',
+                'one',
+                'one_minus_src_alpha',
+            ),
+            depth_mask=not use_2pass,
+            cull_face=False,
+            depth_func='less' if use_2pass else 'lequal',
+        ):
+            self._configure_gl_state()
+            p.draw('triangles', gpu['ibo_btf'])
+
     @property
     def n_shapes(self):
         return self._n
@@ -1631,21 +2573,57 @@ class ShapesBricksVisual(Visual):
             self.transforms.get_transform('visual', 'framebuffer')
         )
         fb_to_render = _matrix(self.transforms.framebuffer_transform)
+        flat_depth = (
+            float(_project(vis_to_fb, [[0.0, 0.0, 0.0]])[0, 2])
+            if self._flat_view
+            else 2.0
+        )
+
+        filters = [
+            f
+            for f in [*self._vshare.filters, *self._filters]
+            if isinstance(f, Alpha)
+        ]
+        alphas = [f.alpha for f in filters]
+        opacity = float(np.prod(alphas))
+        for f in filters:
+            f.fshader['alpha'] = 1.0
+        try:
+            # Try the fast unified quad path first
+            if self._direct is not None:
+                inv_fb = np.linalg.inv(vis_to_fb)
+                base_pt = self._direct['base_pt']
+                fb_pt = _project(vis_to_fb, base_pt[None])[0]
+                one_pixel = fb_pt + [1.0, 0.0, 0.0]
+                data_pt = _project(inv_fb, one_pixel[None])[0]
+                px = float(np.linalg.norm(data_pt - base_pt))
+                clip = self._direct_fits(inv_fb, px, opacity)
+                if clip is not None:
+                    self._draw_direct(
+                        vis_to_fb,
+                        fb_to_render,
+                        px=px,
+                        opacity=opacity,
+                        clip=clip,
+                        flat_depth=flat_depth,
+                    )
+                    return
+            # Fall back to the lean 3D ray-marcher (build bricks lazily if needed)
+            self._ensure_bricks()
+            if self._box is None or self._grid is None:
+                return
+            self._draw_march(vis_to_fb, fb_to_render, opacity, flat_depth)
+        finally:
+            for f, a in zip(filters, alphas, strict=True):
+                f.fshader['alpha'] = float(a)
+
+    def _draw_march(self, vis_to_fb, fb_to_render, opacity, flat_depth):
         lo, hi = self._box
-        flat_depth = 2.0  # (none)
         if self._flat_view:
-            # (x, y) as in the view; z (looked along) in the depth range
-            mid = 0.5 * (lo + hi)
-            flat_depth = float(
-                _project(vis_to_fb, [[mid[0], mid[1], 0.0]])[0, 2]
-            )
-            zc = 0.5 * (lo[2] + hi[2])
             kz = 1.0 / max(hi[2] - lo[2], 1e-30)
             vis_to_fb = vis_to_fb.copy()
             vis_to_fb[:, 2] = 0
-            vis_to_fb[2, :] = 0
-            vis_to_fb[2, 2] = kz
-            vis_to_fb[2, 3] = -kz * zc
+            vis_to_fb[2, :] = (0, 0, kz, -kz * (lo[2] + hi[2]) / 2)
         vis_to_render = fb_to_render @ vis_to_fb
         p = self.shared_program
         # the anchor: near the view (the center of the framebuffer, at the
@@ -1700,25 +2678,13 @@ class ShapesBricksVisual(Visual):
         pts = c + np.vstack([np.zeros(3), np.eye(3) * eps])
         mapped = _project(vis_to_render, pts)
         det = np.linalg.det(mapped[1:] - mapped[0])
-        filters = [
-            f
-            for f in [*self._vshare.filters, *self._filters]
-            if isinstance(f, Alpha)
-        ]
-        alphas = [f.alpha for f in filters]
-        p['u_opacity'] = float(np.prod(alphas))
-        for f in filters:
-            f.fshader['alpha'] = 1.0
-        try:
-            self.update_gl_state(
-                cull_face=True,
-                front_face='ccw' if det > 0 else 'cw',
-                depth_func='lequal',
-            )
+        p['u_opacity'] = opacity
+        with self.update_gl_state(
+            cull_face=True,
+            front_face='ccw' if det > 0 else 'cw',
+            depth_func='lequal',
+        ):
             super().draw()
-        finally:
-            for f, a in zip(filters, alphas, strict=True):
-                f.fshader['alpha'] = float(a)
 
     def _one_plane_in_slab(self):
         """Whether the slab meets at most one plane of the stack (normal to

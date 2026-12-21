@@ -201,31 +201,50 @@ class VispyShapesLayer(VispyBaseLayer):
             return
         indices = []
         paths = {}
+        keys = {}
+        dims_rev = tuple(int(ax) for ax in dims3[::-1])
+        plane_ck = ('plane', dims3)
+        use_others = bool(others)
+        if use_others:
+            lo_o = low[others]
+            hi_o = high[others]
+        w_lo, w_hi = win[1], win[2]
+        d0, d1, d2 = dims_rev
         for i in data_view._z_order:
             shape = shapes[i]
             box = shape._bounding_box
-            if others and not (
-                np.all(box[0, others] >= low[others])
-                and np.all(box[1, others] <= high[others])
+            if use_others and not (
+                np.all(box[0, others] >= lo_o)
+                and np.all(box[1, others] <= hi_o)
             ):
                 continue
-            if box[1, d] < win[1] or box[0, d] > win[2]:
+            if box[1, d] < w_lo or box[0, d] > w_hi:
                 continue
             # (x, y, z: the depth; cached, so unchanged shapes are not
             # rebuilt)
-            path = shape._outline_in(dims3[::-1])
+            path = shape._outline_in(dims_rev)
+            outlines = shape.__dict__['_outlines']
             if len(path) < 2:
                 continue
             indices.append(i)
             paths[i] = path
-        # (the plane of each shape: cached with its outline)
-        keys = {}
-        for i in indices:
-            cache = shapes[i].__dict__.setdefault('_outlines', {})
-            ck = ('plane', dims3)
-            if ck not in cache:
-                cache[ck] = _plane_key(paths[i])
-            keys[i] = cache[ck]
+            if plane_ck not in outlines:
+                # Fast axis-aligned plane check from the already-computed bbox
+                b0, b1 = box[0], box[1]
+                f0 = bool(b0[d0] == b1[d0])
+                f1 = bool(b0[d1] == b1[d1])
+                f2 = bool(b0[d2] == b1[d2])
+                nf = f0 + f1 + f2
+                if nf == 1:
+                    a = 2 if f2 else (1 if f1 else 0)
+                    pk = (a, float(b0[dims_rev[a]]))
+                elif nf > 1:
+                    a = 0 if f0 else 1
+                    pk = (a, float(b0[dims_rev[a]]))
+                else:
+                    pk = _plane_key(path)
+                outlines[plane_ck] = pk
+            keys[i] = outlines[plane_ck]
         stacks, lines = _group_by_plane(data_view, indices, keys)
         planes = [
             (key, *self._plane_data(key, ks, offsets, paths))
@@ -287,10 +306,21 @@ class VispyShapesLayer(VispyBaseLayer):
             base = 0.5 * (offsets.min() + offsets.max())
             z = offsets - base
             matrix = _plane_matrix((key, base))
-            inv = np.linalg.inv(matrix)
-            paths = [
-                (path @ inv[:3, :3].T + inv[:3, 3])[:, :2] for path in outlines
-            ]
+            if isinstance(key, int):
+                # Axis-aligned permutation: avoid matrix multiply & inverse
+                cols = (
+                    slice(1, None)
+                    if key == 0
+                    else slice(None, None, 2)
+                    if key == 1
+                    else slice(None, 2)
+                )
+                paths = [path[:, cols] for path in outlines]
+            else:
+                inv = np.linalg.inv(matrix)
+                rt = inv[:3, :3].T
+                tr = inv[:3, 3]
+                paths = [(path @ rt + tr)[:, :2] for path in outlines]
         fill = data_view.face_color[indices]
         fill[[not s._filled for s in shapes]] = 0
         data = {

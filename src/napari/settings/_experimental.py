@@ -93,13 +93,10 @@ class ExperimentalSettings(EventedSettings):
     shapes_renderer: ShapesRenderer = Field(
         ShapesRenderer.mesh,
         title='Shapes layer renderer',
-        description='How Shapes layers are rendered.\n'
-        "'mesh' triangulates the shapes and draws the triangles.\n"
-        "'bricks' (experimental) draws the shapes from their outlines on "
-        'the GPU, without triangulation: exact when zoomed in and for '
-        'crossing shapes in 3D, and 2D views of nD shapes show them cut to '
-        'the slice. Slower to draw.\n'
-        'Existing layers switch renderer immediately.',
+        description=(
+            'Use triangulated meshes or the experimental GPU outline renderer. '
+            'Existing layers switch immediately.'
+        ),
         validation_alias=AliasChoices(
             'shapes_renderer', 'napari_shapes_renderer'
         ),

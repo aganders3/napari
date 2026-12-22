@@ -266,12 +266,11 @@ def _fresh_settings(monkeypatch) -> None:
         'default',
         TriangulationBackend.fastest_available,
     )
-    # (a module global, set from the settings when they are created: reset
-    # it too, for the tests that use shapes without the settings)
-    from napari.layers.shapes._shapes_models import shape
-    from napari.utils.shapes_renderer import ShapesRenderer
+    from napari.utils import shapes_renderer
 
-    monkeypatch.setattr(shape, 'SHAPES_RENDERER', ShapesRenderer.mesh)
+    monkeypatch.setattr(
+        shapes_renderer, '_renderer', shapes_renderer.ShapesRenderer.mesh
+    )
 
     # calling save() with no config path is normally an error
     # here we just have save() return if called without a valid path

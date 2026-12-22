@@ -33,7 +33,7 @@ from napari.layers.shapes.shape_types import (
     CoordinateArray,
     TriangleArray,
 )
-from napari.utils.shapes_renderer import ShapesRenderer
+from napari.utils.shapes_renderer import ShapesRenderer, get_renderer
 from napari.utils.triangulation_backend import TriangulationBackend
 
 try:
@@ -50,13 +50,11 @@ except ImportError:
 
 
 TRIANGULATION_BACKEND = TriangulationBackend.pure_python
-# (see napari.utils.shapes_renderer)
-SHAPES_RENDERER = ShapesRenderer.mesh
 
 
 def _meshes_enabled() -> bool:
     """Whether shapes are triangulated (only the mesh renderer needs it)."""
-    return ShapesRenderer.mesh == SHAPES_RENDERER
+    return ShapesRenderer.mesh == get_renderer()
 
 
 def _is_orthogonal(transform: npt.NDArray) -> bool:

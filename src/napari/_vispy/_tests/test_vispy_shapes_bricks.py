@@ -12,6 +12,18 @@ from napari.settings import get_settings
 _SQUARE = np.array([[0, 0], [0, 10], [10, 10], [10, 0]])
 
 
+def _path_data(paths, *, fill=(1, 1, 1, 1), **extra):
+    n = len(paths)
+    return {
+        'paths': paths,
+        'closed': np.ones(n, bool),
+        'fill_color': np.tile(fill, (n, 1)),
+        'edge_color': np.ones((n, 4)),
+        'edge_width': np.ones(n),
+        **extra,
+    }
+
+
 def _lists(v):
     """The (shape, inside, segments, ref) entries of every brick."""
     d, out = v._d, {}
@@ -77,15 +89,10 @@ def test_incremental_edits_match_a_full_build(tilt):
 
     def planes():
         def data(ks):
-            return {
-                'paths': [paths[k] for k in ks],
-                'closed': np.ones(len(ks), bool),
-                'fill_color': np.tile([1, 0, 0, 0.5], (len(ks), 1)),
-                'edge_color': np.ones((len(ks), 4)),
-                'edge_width': np.full(len(ks), 1.0),
-                'sources': [paths[k] for k in ks],
-                'z': z[ks],
-            }
+            subset = [paths[k] for k in ks]
+            return _path_data(
+                subset, fill=(1, 0, 0, 0.5), sources=subset, z=z[ks]
+            )
 
         half = n // 2
         return [
@@ -120,21 +127,10 @@ def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
     paths = [big] + small
 
     def planes():
-        k = len(paths)
-        return [
-            (
-                np.eye(4),
-                {
-                    'paths': list(paths),
-                    'closed': np.ones(k, bool),
-                    'fill_color': np.tile([1, 0, 0, 0.5], (k, 1)),
-                    'edge_color': np.ones((k, 4)),
-                    'edge_width': np.full(k, 1.0),
-                    'sources': list(paths),
-                    'z': np.zeros(k),
-                },
-            )
-        ]
+        data = _path_data(
+            list(paths), fill=(1, 0, 0, 0.5), sources=list(paths)
+        )
+        return [(np.eye(4), data)]
 
     v = sb.ShapesBricksVisual()
     v.set_planes(planes())
@@ -168,20 +164,10 @@ def test_dragged_shapes_are_drawn_offset_until_they_settle():
     ]
 
     def planes():
-        k = len(paths)
-        return [
-            (
-                np.eye(4),
-                {
-                    'paths': list(paths),
-                    'closed': np.ones(k, bool),
-                    'fill_color': np.tile([1, 0, 0, 0.5], (k, 1)),
-                    'edge_color': np.ones((k, 4)),
-                    'edge_width': np.full(k, 1.0),
-                    'sources': list(paths),
-                },
-            )
-        ]
+        data = _path_data(
+            list(paths), fill=(1, 0, 0, 0.5), sources=list(paths)
+        )
+        return [(np.eye(4), data)]
 
     v = sb.ShapesBricksVisual()
     v.set_slab(None, flat_view=True)
@@ -439,18 +425,7 @@ def test_bricks_are_built_once_when_sized_down(monkeypatch):
     rng = np.random.default_rng(5)
     n = 2000
     paths = list(rng.uniform(0, 100, (n, 6, 2)))
-    planes = [
-        (
-            np.eye(4),
-            {
-                'paths': paths,
-                'closed': np.ones(n, bool),
-                'fill_color': np.ones((n, 4)),
-                'edge_color': np.ones((n, 4)),
-                'edge_width': np.ones(n),
-            },
-        )
-    ]
+    planes = [(np.eye(4), _path_data(paths))]
     calls = []
     build = sb.build_bricks
 
@@ -494,13 +469,7 @@ def test_bricks_built_in_threads_match_one_build(monkeypatch):
     rng = np.random.default_rng(6)
     n = 300
     paths = list(rng.uniform(0, 100, (n, 6, 2)))
-    shapes = {
-        'paths': paths,
-        'closed': np.ones(n, bool),
-        'fill_color': np.ones((n, 4)),
-        'edge_color': np.ones((n, 4)),
-        'edge_width': np.ones(n),
-    }
+    shapes = _path_data(paths)
     built = []
     for per_thread in (10**9, 1):
         monkeypatch.setattr(sb, '_PER_THREAD', per_thread)
@@ -574,14 +543,7 @@ def test_stack_bricks_list_their_planes_sorted():
 
 def test_stack_edit_can_invalidate_exact_alignment():
     path = np.array([[0.0, 0.0], [10, 0], [0, 10]])
-    data = {
-        'paths': [path],
-        'sources': [path],
-        'closed': np.ones(1, bool),
-        'fill_color': np.ones((1, 4)),
-        'edge_color': np.ones((1, 4)),
-        'edge_width': np.ones(1),
-    }
+    data = _path_data([path], sources=[path])
     visual = sb.ShapesBricksVisual()
     plane = np.eye(4)
     visual.set_planes([(plane, data)])

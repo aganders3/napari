@@ -82,7 +82,17 @@ def flatten(paths):
     return np.concatenate(paths).astype(np.float64, copy=False), lengths
 
 
-def edge_kinds(verts, lengths, closed):
+def _path_edges(lengths):
+    """Per-path start indices and the next vertex for each closed outline."""
+    ends = np.cumsum(lengths)
+    starts = ends - lengths
+    nonempty = lengths > 0
+    next_vertex = np.arange(1, ends[-1] + 1)
+    next_vertex[ends[nonempty] - 1] = starts[nonempty]
+    return starts, next_vertex
+
+
+def _edge_kinds(verts, nxt, sid, valid, lengths):
     """Kind of the edge from each vertex to the next one of its shape.
 
     0: no edge, 1: fill only, 2: fill and stroke. Edges that appear twice
@@ -90,18 +100,7 @@ def edge_kinds(verts, lengths, closed):
     of them, all are 1 (and are left out of the cells: they cross any
     segment an even number of times), with an odd number, all but one.
     """
-    n_v = len(verts)
-    lengths = np.asarray(lengths, np.int64)
-    first = np.cumsum(lengths) - lengths
-    sid = np.repeat(np.arange(len(lengths)), lengths)
-    closed = np.asarray(closed, bool)
-    nz = lengths > 0
-    nxt = np.arange(1, n_v + 1)
-    last = first + lengths - 1
-    nxt[last[nz]] = first[nz]
-    valid = np.ones(n_v, bool)
-    valid[last[nz & ~closed]] = False
-    a_all, b_all = verts, verts[nxt] if n_v else verts
+    a_all, b_all = verts, verts[nxt]
     valid &= np.any(a_all != b_all, axis=1)
     kind = 2.0 * valid
     # Duplicate edges (either direction, same shape): hash the edges, then
@@ -161,9 +160,9 @@ def _project(matrix, pts):
     return q / w[:, None]
 
 
-def _rows(a):
+def _rows(a, width=None):
     """(n, 4) texels -> rows of at most _TEX_WIDTH (zero padded)."""
-    w = min(len(a), _TEX_WIDTH) or 1
+    w = width if width is not None else min(len(a), _TEX_WIDTH) or 1
     h = -(-len(a) // w) or 1
     out = np.zeros((h * w, 4), np.float32)
     out[: len(a)] = a
@@ -406,11 +405,12 @@ def build_bricks(shapes, grid, rect=None):
     }
     if not len(verts):
         return empty
-    kind = edge_kinds(verts, lengths, closed)
+    first, nxt = _path_edges(lengths)
     sid = np.repeat(np.arange(n_s), lengths)
-    first = np.cumsum(lengths) - lengths
-    nxt = np.arange(1, len(verts) + 1)
-    nxt[first + lengths - 1] = first
+    valid = np.ones(len(verts), bool)
+    open_paths = (lengths > 0) & ~closed
+    valid[(first + lengths - 1)[open_paths]] = False
+    kind = _edge_kinds(verts, nxt, sid, valid, lengths)
     v3 = o[sid] + verts[:, :1] * ux[sid] + verts[:, 1:] * uy[sid]
 
     # --- edges (stroked; fill-only bridge pairs cancel) -> bricks nearby:
@@ -632,9 +632,8 @@ def _outlines(sh):
     wh = np.zeros((len(lengths), 2))
     ne = np.flatnonzero(lengths > 0)
     if len(ne):
-        first = (np.cumsum(lengths) - lengths)[ne]
-        nxt = np.arange(1, len(verts) + 1)
-        nxt[first + lengths[ne] - 1] = first
+        first, nxt = _path_edges(lengths)
+        first = first[ne]
         diff = verts[nxt] - verts
         edge = np.sqrt((diff * diff).sum(1))
         per[ne] = np.add.reduceat(edge, first)
@@ -932,34 +931,32 @@ class ShapesBricksVisual(Visual):
         self._write_shapes(np.arange(n_s), upload=False)
         for out, rect in chunks:
             self._append(out, rect, upload=False)
-        self._tex = gloo.Texture2D(
-            self._d.reshape(rows, _TEX_WIDTH, 4),
-            internalformat='rgba32f',
-            interpolation='nearest',
+        self._tex = self._new_texture(
+            'data', 'tex', self._d.reshape(rows, _TEX_WIDTH, 4)
         )
-        bricks = _rows(self._bricks)
-        self._tex_bricks = gloo.Texture2D(
-            bricks,
-            internalformat='rgba32f',
-            interpolation='nearest',
+        self._tex_bricks = self._new_texture(
+            'bricks', 'bricks', _rows(self._bricks)
         )
         self._tex_coarse = None
         self._upload_coarse()
-        self._sync_march_uniforms(
-            self.shared_program, rows, bricks.shape[1::-1]
-        )
+        self._sync_grid_uniforms()
         self._box = (grid['g0'], grid['g0'] + n * grid['b'])
         self.last_edit = ('full', len(self._bricks))
 
-    def _sync_march_uniforms(self, p, data_rows, bricks_shape):
+    def _new_texture(self, name, prefix, rows):
+        texture = gloo.Texture2D(
+            rows, internalformat='rgba32f', interpolation='nearest'
+        )
+        height, width = rows.shape[:2]
+        p = self.shared_program
+        p[f'u_{name}'] = texture
+        p[f'u_{prefix}_width'] = width
+        p[f'u_{prefix}_inv'] = (1.0 / width, 1.0 / height)
+        return texture
+
+    def _sync_grid_uniforms(self):
+        p = self.shared_program
         grid = self._grid
-        n = grid['n']
-        p['u_data'] = self._tex
-        p['u_tex_width'] = _TEX_WIDTH
-        p['u_tex_inv'] = (1.0 / _TEX_WIDTH, 1.0 / data_rows)
-        p['u_bricks'] = self._tex_bricks
-        p['u_bricks_width'] = bricks_shape[0]
-        p['u_bricks_inv'] = (1.0 / bricks_shape[0], 1.0 / bricks_shape[1])
         p['u_margin'] = float(grid['margin'])
         p['u_b'] = grid['b'].astype(np.float32)
         k = grid['stack']
@@ -971,7 +968,7 @@ class ShapesBricksVisual(Visual):
             grid['exact_stack'] = bool(np.all(np.abs(normals) == axis))
             p['u_stack'] = (*axis, 2.0 if grid['exact_stack'] else 1.0)
         p['u_hw_max'] = float(self._sh['hw'].max(initial=0.0))
-        p['u_n'] = n.astype(np.float32)
+        p['u_n'] = grid['n'].astype(np.float32)
 
     def _write_shapes(self, ks, upload=True):
         ks = np.asarray(ks, np.int64)
@@ -1086,19 +1083,12 @@ class ShapesBricksVisual(Visual):
         occ = occ.reshape(nc[2], 4, nc[1], 4, nc[0], 4).sum((1, 3, 5))
         coarse = np.zeros((int(np.prod(nc)), 4), np.float32)
         coarse[:, 0] = occ.reshape(-1)
-        p = self.shared_program
         coarse = _rows(coarse)
         if self._tex_coarse is None:
-            self._tex_coarse = gloo.Texture2D(
-                coarse, internalformat='rgba32f', interpolation='nearest'
-            )
-            p['u_coarse'] = self._tex_coarse
+            self._tex_coarse = self._new_texture('coarse', 'coarse', coarse)
+            self.shared_program['u_nc'] = nc.astype(np.float32)
         else:
             self._tex_coarse.set_data(coarse)
-        cs = coarse.shape[1::-1]
-        p['u_coarse_width'] = cs[0]
-        p['u_coarse_inv'] = (1.0 / cs[0], 1.0 / cs[1])
-        p['u_nc'] = nc.astype(np.float32)
 
     def _try_incremental(self, sh):
         old = self._sh
@@ -1219,9 +1209,7 @@ class ShapesBricksVisual(Visual):
         last = int((hi[2] * nb[1] + hi[1]) * nb[0] + hi[0])
         w = min(len(self._bricks), _TEX_WIDTH)
         r0, r1 = first // w, last // w + 1
-        rows = _rows(self._bricks[r0 * w : r1 * w])
-        if rows.shape[1] < w:  # (one partial row)
-            rows = np.pad(rows, ((0, 0), (0, w - rows.shape[1]), (0, 0)))
+        rows = _rows(self._bricks[r0 * w : r1 * w], width=w)
         self._tex_bricks.set_data(rows, offset=(r0, 0))
         self._upload_coarse()
         self.last_edit = ('incremental', n_b)

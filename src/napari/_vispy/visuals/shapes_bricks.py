@@ -64,16 +64,6 @@ def _box_template():
     return np.array(tris, dtype=np.float32)
 
 
-def _radix_argsort(keys, n_bits):
-    """Stable argsort of non-negative integers (16 bit radix passes)."""
-    keys = np.asarray(keys)
-    order = np.argsort((keys & 0xFFFF).astype(np.uint16), kind='stable')
-    for shift in range(16, max(n_bits, 1), 16):
-        digit = ((keys[order] >> shift) & 0xFFFF).astype(np.uint16)
-        order = order[np.argsort(digit, kind='stable')]
-    return order
-
-
 def flatten(paths):
     """Vertices (float64) and number of vertices of each path."""
     lengths = np.array([len(p) for p in paths], dtype=np.int64)
@@ -118,8 +108,7 @@ def _edge_kinds(verts, nxt, sid, valid, lengths):
             hb = ab[:, 2] * mix[0] ^ ab[:, 3] * mix[1]
             # symmetric in a, b
             h = (ha + hb) ^ (ha * hb) ^ sid[cand].astype(np.uint64) * mix[1]
-        h >>= np.uint64(16)  # 48 bits: 3 radix passes
-        order = _radix_argsort(h, 48)
+        order = np.argsort(h, kind='stable')
         hs = h[order]
         same = hs[1:] == hs[:-1]
         dup = np.zeros(len(cand), bool)
@@ -469,7 +458,7 @@ def build_bricks(shapes, grid, rect=None):
     # --- entries: (brick, shape), by brick, then by shape (the ids are
     # increasing: the same order), segments sorted with them
     key_e = brick_e * n_s + sid[pe]
-    by_key = _radix_argsort(key_e, int(n.prod() * n_s).bit_length())
+    by_key = np.argsort(key_e, kind='stable')
     pe, key_e = pe[by_key], key_e[by_key]
     run = np.flatnonzero(np.diff(key_e, prepend=-1) != 0)
     # (and the closed shapes' bricks without edges: merged in, the two

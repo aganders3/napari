@@ -331,13 +331,14 @@ def test_2d_view_cuts_paths_not_in_a_plane(point, margin, piece):
     if piece is None:
         return
     # (x, y): along y, as z
-    pos = edges._pos[:, :2]
-    if margin == 0:
-        # (as long as the edge is wide)
-        np.testing.assert_allclose(pos, [[10, point - 1], [10, point + 1]])
-    else:
-        np.testing.assert_allclose(pos, [[10, piece[0]], [10, piece[1]]])
-    assert (edges._color[:, 3].min() < 1) == (margin > 0)
+    mesh = edges.mesh_data
+    pos = mesh.get_vertices()
+    # The stroke retains its data width and its clipped centerline.
+    np.testing.assert_allclose([pos[:, 0].min(), pos[:, 0].max()], [9, 11])
+    expected = [point - 1, point + 1] if margin == 0 else piece
+    np.testing.assert_allclose([pos[:, 1].min(), pos[:, 1].max()], expected)
+    alpha = mesh.get_vertex_colors()[:, 3]
+    assert (alpha.min() < 1) == (margin > 0)
 
 
 def test_inside_matches_testing_every_edge():

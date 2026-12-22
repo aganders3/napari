@@ -6,7 +6,7 @@ import typing
 
 import numpy as np
 
-from napari.layers.shapes._shapes_utils import path_plane
+from napari.layers.shapes._shapes_utils import path_plane, triangulate_edge
 
 if typing.TYPE_CHECKING:
     from napari._vispy.visuals.shapes import ShapesVisual
@@ -23,7 +23,6 @@ class ShapesBricksLayer:
         self.layer = layer
         self.node = node
         self._slab_window = None
-        self._edge_widths = None
 
     def update(self) -> None:
         """Upload outlines and update the slice.
@@ -48,7 +47,7 @@ class ShapesBricksLayer:
             planes = [self._plane_data(None, indices)] if indices else []
             bricks.set_slab(None, flat_view=sl.ndisplay == 2)
             bricks.set_planes(planes)
-            self._set_edge_data([])
+            self.node.shape_edges.visible = False
             return
         view3 = sl.ndisplay == 3
         data_view = layer._data_view
@@ -153,7 +152,10 @@ class ShapesBricksLayer:
         shapes = self.layer._data_view.shapes
         if view3:
             self.node.shape_bricks.set_slab(None, flat_view=False)
-            self._set_edge_data(lines)
+            self._set_edge_meshes(
+                (path, i, shapes[i]._edge_closed, None)
+                for path, i in zip(paths, lines, strict=True)
+            )
             return
         fade = 0.0 if thin else _SLAB_FADE
         self.node.shape_bricks.set_slab(
@@ -169,8 +171,16 @@ class ShapesBricksLayer:
         mid = 0.5 * (low + high)
         half = 0.5 * (high - low)
         alpha = 1.0 - fade * np.abs(xyz[:, 2] - mid) / half
-        lines = np.asarray(lines, dtype=int)
-        self._set_edge_data(lines, (lines[owner], xyz[:, :2], alpha, connect))
+        ends = np.flatnonzero(~connect) + 1
+        self._set_edge_meshes(
+            (
+                xyz[start:end, :2],
+                lines[owner[start]],
+                False,
+                None if thin else alpha[start:end],
+            )
+            for start, end in zip(np.r_[0, ends][:-1], ends, strict=True)
+        )
 
     def _plane_data(self, key, indices, offsets=None, paths3=None):
         """The matrix (planes -> visual) and data of the shapes in a stack of
@@ -224,53 +234,46 @@ class ShapesBricksLayer:
         }
         return matrix, data
 
-    def _set_edge_data(self, indices, cut=None) -> None:
-        """Draw the edges of the shapes that are not in a plane as lines
-        (cut: their pieces, as (shape of each point, displayed (x, y), alpha,
-        connect (to the next point)); default: the displayed outlines,
-        opaque)."""
+    def _set_edge_meshes(self, paths) -> None:
+        """Draw nonplanar outlines or the 2D pieces cut from them."""
         data_view = self.layer._data_view
-        if cut is None:
-            if indices:
-                paths = data_view.outlines(indices)
-                lengths = [len(path) for path in paths]
-                owner = np.repeat(indices, lengths)
-                pos = np.concatenate(paths)[:, ::-1]
-                # (each point to the next, except at the end of each path)
-                connect = np.ones(len(pos), dtype=bool)
-                connect[np.cumsum(lengths) - 1] = False
-        else:
-            owner, pos, alpha, connect = cut
-        if not len(indices) or not len(owner):
-            self._edge_widths = None
-            self.node.shape_edges.visible = False
-            return
-        color = data_view.edge_color[owner]
-        if cut is not None:
-            color[:, 3] *= alpha
-        self._edge_widths = np.asarray(data_view.edge_widths, np.float32)[
-            owner
-        ]
-        self.node.shape_edges.set_data(
-            pos=pos, color=color, connect=connect, width=self._edge_widths
-        )
-        self.node.shape_edges.visible = True
-
-    def update_edge_width(self) -> None:
-        # The edge widths are in scene units, but the shape edge widths are
-        # in data units: scale them by the (mean) scale of the data to scene
-        # transform.
-        if self._edge_widths is None:
-            return
-        linear = self.node.transform.matrix[:3, :3]
-        ndisplay = self.layer._slice_input.ndisplay
-        scale = np.linalg.svd(linear[:ndisplay, :ndisplay], compute_uv=False)
-        self.node.shape_edges.set_data(width=self._edge_widths * scale.mean())
+        vertices, faces, colors = [], [], []
+        offset = 0
+        for path, index, closed, alpha in paths:
+            centers, offsets, triangles = triangulate_edge(path, closed=closed)
+            if not len(triangles):
+                continue
+            width = data_view.shapes[index].edge_width
+            # The 3D triangulator returns unit-radius tube offsets.
+            if path.shape[1] == 3:
+                width *= 0.5
+            vertices.append(centers + width * offsets)
+            faces.append(triangles + offset)
+            rgba = np.tile(data_view.edge_color[index], (len(centers), 1))
+            if alpha is not None:
+                # A join can duplicate a path vertex in the mesh. Give all
+                # copies its slice opacity.
+                points = np.concatenate([path.astype(centers.dtype), centers])
+                _, inverse = np.unique(points, axis=0, return_inverse=True)
+                path_ids, center_ids = np.split(inverse.ravel(), [len(path)])
+                opacity = np.zeros(len(points))
+                np.maximum.at(opacity, path_ids, alpha)
+                rgba[:, 3] *= opacity[center_ids]
+            colors.append(rgba)
+            offset += len(centers)
+        visual = self.node.shape_edges
+        visual.visible = bool(faces)
+        if faces:
+            visual.set_data(
+                vertices=np.concatenate(vertices),
+                faces=np.concatenate(faces),
+                vertex_colors=np.concatenate(colors),
+            )
 
     def clear(self) -> None:
         self._slab_window = None
         self.node.shape_bricks.set_planes([])
-        self._set_edge_data([])
+        self.node.shape_edges.visible = False
 
 
 def _plane_matrix(key) -> np.ndarray:

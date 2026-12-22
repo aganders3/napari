@@ -90,10 +90,6 @@ class VispyShapesLayer(VispyBaseLayer):
         )
         self.node.shape_faces.visible = has_faces
 
-    def _on_matrix_change(self) -> None:
-        super()._on_matrix_change()
-        self._bricks.update_edge_width()
-
     def _on_highlight_change(self) -> None:
         if len(self.layer.selected_data) > 1000:
             # Defer to next frame to avoid blocking UI

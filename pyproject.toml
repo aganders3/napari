@@ -75,7 +75,7 @@ dependencies = [
     "toolz>=0.12.1",
     "tqdm>=4.56.0",
     "typing-extensions>=4.14",
-    "vispy @ git+https://github.com/aganders3/vispy@aganders3/projected-lines-width",
+    "vispy>=0.17.0,<0.18",
     "wrapt>=1.14.1",
 ]
 dynamic = [

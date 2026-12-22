@@ -99,6 +99,11 @@ class ShapesBricksLayer:
         paths = {}
         lines = []
         dims_rev = dims3[::-1]
+        # (most shapes are flat along an axis: found all at once)
+        lo, hi = boxes[:, 0, dims_rev], boxes[:, 1, dims_rev]
+        flat = lo == hi
+        is_flat = flat.any(axis=1)
+        flat_axis = flat.argmax(axis=1)
         for i in z_order[in_window[z_order]]:
             shape = shapes[i]
             # (x, y, z: the depth; cached, so unchanged shapes are not
@@ -107,10 +112,13 @@ class ShapesBricksLayer:
             if len(path) < 2:
                 continue
             paths[i] = path
-            plane = shape._cached(
-                ('plane', dims_rev),
-                partial(_outline_plane, path, boxes[i][:, dims_rev]),
-            )
+            if is_flat[i]:
+                axis = int(flat_axis[i])
+                plane = (axis, float(lo[i, axis]))
+            else:
+                plane = shape._cached(
+                    ('plane', dims_rev), partial(_plane_key, path)
+                )
             if plane is None:
                 if shape.edge_width > 0:
                     lines.append(i)
@@ -376,15 +384,6 @@ def _clip_to_slab(paths, closed, widths, lo, hi):
     connect = np.ones(len(out), dtype=bool)
     connect[at[ends]] = False
     return owner, out, connect
-
-
-def _outline_plane(path, box):
-    """_plane_key of an outline, from its bounding box (lo, hi) if flat."""
-    flat = np.flatnonzero(box[0] == box[1])
-    if len(flat):
-        a = int(flat[0])
-        return (a, float(box[0, a]))
-    return _plane_key(path)
 
 
 def _plane_key(path):

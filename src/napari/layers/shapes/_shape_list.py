@@ -11,7 +11,10 @@ import numpy.typing as npt
 from napari.layers.shapes._mesh import Mesh
 from napari.layers.shapes._shapes_constants import ShapeType, shape_classes
 from napari.layers.shapes._shapes_models import Line, Path, Shape
-from napari.layers.shapes._shapes_models.shape import _segments
+from napari.layers.shapes._shapes_utils import (
+    outline_segments,
+    segments_cross_box,
+)
 from napari.layers.shapes.shape_types import (
     CoordinateArray,
     CoordinateDtype,
@@ -351,24 +354,6 @@ def _fill_arrays(
         # Update offsets
         mesh_vertices_offset += n_edge_vertices
         triangles_offset += n_edge_triangles
-
-
-def _segments_cross_box(a, b, lo, hi) -> bool:
-    """Whether any of the 2D segments a-b crosses the box lo-hi."""
-    # (Liang-Barsky clipping of all the segments at once)
-    d = b - a
-    t0 = np.zeros(len(a))
-    t1 = np.ones(len(a))
-    ok = np.ones(len(a), dtype=bool)
-    for k in range(2):
-        for p, q in ((-d[:, k], a[:, k] - lo[k]), (d[:, k], hi[k] - a[:, k])):
-            par = p == 0
-            ok &= ~(par & (q < 0))
-            with np.errstate(divide='ignore', invalid='ignore'):
-                r = np.where(par, 0.0, q / np.where(par, 1, p))
-            t0 = np.where(~par & (p < 0), np.maximum(t0, r), t0)
-            t1 = np.where(~par & (p > 0), np.minimum(t1, r), t1)
-    return bool(np.any(ok & (t0 <= t1)))
 
 
 def _batch_dec(meth):
@@ -1845,8 +1830,8 @@ class ShapeList:
             return False
         if np.any(np.all((path >= lo) & (path <= hi), axis=1)):
             return True
-        a, b = _segments(path, shape._edge_closed)
-        if len(a) and _segments_cross_box(a, b, lo, hi):
+        a, b = outline_segments(path, shape._edge_closed)
+        if len(a) and segments_cross_box(a, b, lo, hi):
             return True
         # the box is inside the face
         closed = shape._edge_closed and len(path) > 2

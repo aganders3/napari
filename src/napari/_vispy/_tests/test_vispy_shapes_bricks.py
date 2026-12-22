@@ -1,13 +1,15 @@
 import numpy as np
 import pytest
 
-from napari._vispy.layers import shapes as shapes_layer_module
+from napari._tests.utils import skip_local_popups, skip_on_win_ci
 from napari._vispy.layers.shapes import VispyShapesLayer
 from napari._vispy.utils.qt_font import FontInfo
 from napari._vispy.visuals import shapes_bricks as sb
 from napari.components import Dims
 from napari.layers import Shapes
 from napari.settings import get_settings
+
+_SQUARE = np.array([[0, 0], [0, 10], [10, 10], [10, 0]])
 
 
 def _lists(v):
@@ -40,7 +42,7 @@ def _rebuilt(v, planes):
     ks = np.arange(len(sh['paths']))
     out = sb.build_bricks(sb._subset(sh, ks), v._grid)
     w._grid, w._sh, w._cap = v._grid, sh, v._cap
-    w._top = sb._ROW * w._cap
+    w._top = sb.SHAPE_TEXELS * w._cap
     w._d = np.zeros((len(v._d) * 4, 4), np.float32)
     w._bricks = np.zeros_like(v._bricks)
     w._write_shapes(ks, upload=False)
@@ -48,61 +50,10 @@ def _rebuilt(v, planes):
     return w
 
 
-@pytest.fixture
-def ray_march(monkeypatch):
-    """Exercise brick construction even for shapes that fit the quad path."""
-    monkeypatch.setattr(sb, '_DIRECT_MAX_SEG', 0)
-
-
-def test_direct_edit_updates_segments_and_invalidates_fallback():
-    paths = [
-        np.array([[0.0, 0], [2, 0], [0, 2]]),
-        np.array([[3.0, 3], [5, 3], [3, 5]]),
-    ]
-    data = {
-        'paths': paths,
-        'sources': paths,
-        'closed': np.ones(2, bool),
-        'fill_color': np.ones((2, 4)),
-        'edge_color': np.ones((2, 4)),
-        'edge_width': np.ones(2),
-    }
-    planes = [(None, np.eye(4), data)]
-    visual = sb.ShapesBricksVisual()
-    visual.set_planes(planes)
-    assert visual._grid is None
-    direct = visual._direct
-    visual._ensure_bricks()
-    old_bricks = visual._bricks
-
-    paths[0] = paths[0].copy()
-    paths[0][1, 0] = 3
-    visual.set_planes(planes)
-    assert visual._direct is direct
-    assert visual.last_edit == ('direct', 1)
-    assert visual._bricks_dirty
-    fresh = sb._direct_build(sb._gather(planes), 2, direct['base_pt'])
-    for key in ('box', 'org', 'seg', 'tex_arr'):
-        np.testing.assert_array_equal(direct[key], fresh[key])
-
-    visual._ensure_bricks()
-    assert visual._bricks is not old_bricks
-    assert _lists(visual) == _lists(_rebuilt(visual, planes))
-
-    visual.set_slab(flat_view=True)
-    paths[0] = paths[0] + [0.5, -0.25]
-    visual.set_planes(planes)
-    assert visual.last_edit == ('move', 0)
-    assert direct['seg'][0, 3] == 1
-    visual._settle()
-    assert visual.last_edit == ('direct', 1)
-    assert direct['seg'][0, 3] == 0
-
-
 @pytest.mark.parametrize(
     'tilt', [0.6, 0.0, None], ids=['oblique', 'stack', 'flat']
 )
-def test_incremental_edits_match_a_full_build(tilt, ray_march):
+def test_incremental_edits_match_a_full_build(tilt):
     """(flat: all the shapes in one plane, as in a 2D layer)"""
     rng = np.random.default_rng(0)
 
@@ -208,7 +159,7 @@ def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
         assert _lists(v) == _lists(_rebuilt(v, planes())), it
 
 
-def test_dragged_shapes_are_drawn_offset_until_they_settle(ray_march):
+def test_dragged_shapes_are_drawn_offset_until_they_settle():
     rng = np.random.default_rng(2)
     t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
     big = np.c_[50 + 30 * np.cos(t), 50 + 30 * np.sin(t)]
@@ -298,7 +249,7 @@ def _crossing_squares():
 )
 def test_2d_view_cuts_shapes_near_the_slice(point, margin, slab, n_shapes):
     """With bricks, a 2D view of nD shapes draws those in the slab, or within
-    _SLAB_PAD of its thickness of a thick one (in 3D: the depth is the dim not
+    one thickness of a thick one (in 3D: the depth is the dim not
     displayed), cut to the slab."""
     get_settings().experimental.shapes_renderer = 'bricks'
     layer = _crossing_squares()
@@ -319,7 +270,7 @@ def test_2d_view_cuts_shapes_near_the_slice(point, margin, slab, n_shapes):
 
 
 def test_2d_view_moves_a_thick_slab_within_its_window():
-    """A thick slab's slices within the window (_SLAB_PAD of its thickness
+    """A thick slab's slices within the window (one thickness
     around the first one) only move the slab; past it, the window moves (and
     the shapes in it are rebuilt). A thin slab has none."""
     get_settings().experimental.shapes_renderer = 'bricks'
@@ -331,7 +282,7 @@ def test_2d_view_moves_a_thick_slab_within_its_window():
     layer._slice_dims(dims)
     vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
     bricks = vispy_layer.node.shape_bricks
-    pad = shapes_layer_module._SLAB_PAD * 4
+    pad = 4
     calls = []
     set_planes = bricks.set_planes
     bricks.set_planes = lambda planes: (calls.append(1), set_planes(planes))
@@ -484,7 +435,7 @@ def test_edge_bricks_finds_every_brick_an_edge_meets():
     assert len(got - expected) <= 0.01 * len(got)
 
 
-def test_bricks_are_built_once_when_sized_down(monkeypatch, ray_march):
+def test_bricks_are_built_once_when_sized_down(monkeypatch):
     """(the brick size is chosen from a sample of the shapes)"""
     rng = np.random.default_rng(5)
     n = 2000
@@ -541,7 +492,7 @@ def _ordered_lists(v):
     return out
 
 
-def test_bricks_built_in_threads_match_one_build(monkeypatch, ray_march):
+def test_bricks_built_in_threads_match_one_build(monkeypatch):
     rng = np.random.default_rng(6)
     n = 300
     paths = list(rng.uniform(0, 100, (n, 6, 2)))
@@ -589,9 +540,9 @@ def test_2d_and_3d_views_share_the_bricks():
     assert bricks.n_shapes == 2
 
 
-def test_stack_bricks_list_their_planes_sorted(ray_march):
+def test_stack_bricks_list_their_planes_sorted():
     """A stack: a brick lists the shapes of its planes (not its neighbours'
-    beyond the half width and the stack margin), by plane then by shape."""
+    beyond the half width and the stack margin), in both viewing orders."""
     get_settings().experimental.shapes_renderer = 'bricks'
     t = np.linspace(0, 2 * np.pi, 10, endpoint=False)
     ring = np.c_[30 + 20 * np.cos(t), 30 + 20 * np.sin(t)]
@@ -612,9 +563,244 @@ def test_stack_bricks_list_their_planes_sorted(ray_march):
         ent = d[first : first + 2 * cnt : 2]
         off, shape = ent[:, 3], np.abs(ent[:, 0]) - 1
         assert np.all(np.abs(off) <= reach)
-        order = np.lexsort((shape, off))
-        assert np.array_equal(order, np.arange(cnt))
+        order = np.lexsort((-shape, off))
+        np.testing.assert_array_equal(order, np.arange(cnt))
+        mirror = d[first + 1 : first + 2 * cnt : 2, 3].astype(int)
+        reverse = (np.arange(cnt) + mirror)[::-1]
+        np.testing.assert_array_equal(reverse, np.lexsort((-shape, -off)))
         ijk = (bi % n[0], (bi // n[0]) % n[1], bi // (n[0] * n[1]))
         center = grid['g0'][k] + (ijk[k] + 0.5) * grid['b'][k]
         z = bricks._sh['o'][shape.astype(int), k]
         assert np.allclose(z - center, off, atol=1e-4)
+
+
+def test_stack_edit_can_invalidate_exact_alignment():
+    path = np.array([[0.0, 0.0], [10, 0], [0, 10]])
+    data = {
+        'paths': [path],
+        'sources': [path],
+        'closed': np.ones(1, bool),
+        'fill_color': np.ones((1, 4)),
+        'edge_color': np.ones((1, 4)),
+        'edge_width': np.ones(1),
+    }
+    visual = sb.ShapesBricksVisual()
+    plane = np.eye(4)
+    visual.set_planes([(0, plane, data)])
+    assert visual._grid['exact_stack']
+
+    # Slight tilts still use the stack grid, but cannot use its exact
+    # plane-depth order.
+    angle = 1e-3
+    plane[1:3, 1:3] = [
+        [np.cos(angle), -np.sin(angle)],
+        [np.sin(angle), np.cos(angle)],
+    ]
+    visual.set_planes([(0, plane, data)])
+    assert visual._grid['stack'] == 2
+    assert not visual._grid['exact_stack']
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('renderer', ['mesh', 'bricks'])
+def test_shapes_fill_edge_and_order(make_napari_viewer, renderer):
+    """Faces, edges and overlapping shapes are drawn in z order, with
+    either renderer (switched to after the layer is drawn)."""
+    viewer = make_napari_viewer(show=True)
+    viewer.add_shapes(
+        [
+            np.array([[0, 0], [0, 100], [100, 100], [100, 0]]),
+            np.array([[50, 50], [50, 150], [150, 150], [150, 50]]),
+        ],
+        shape_type='rectangle',
+        face_color=['red', 'lime'],
+        edge_color='blue',
+        edge_width=10,
+        opacity=1,
+    )
+    viewer.reset_view()
+    viewer.screenshot(canvas_only=True, flash=False)
+    get_settings().experimental.shapes_renderer = renderer
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+
+    def color_at(row, col):
+        # data coordinates to screenshot pixels
+        pos = np.array([row, col, 1])
+        canvas = viewer.window._qt_viewer.canvas
+        world_to_canvas = canvas.layer_to_visual[viewer.layers[0]].node
+        r, c = world_to_canvas.get_transform('visual', 'canvas').map(
+            pos[[1, 0, 2]]
+        )[:2][::-1]
+        scale = screenshot.shape[0] / canvas.size[0]
+        return screenshot[int(r * scale), int(c * scale), :3]
+
+    np.testing.assert_array_equal(color_at(25, 25), [255, 0, 0])
+    # the second shape is on top where they overlap
+    np.testing.assert_array_equal(color_at(75, 75), [0, 255, 0])
+    np.testing.assert_array_equal(color_at(125, 125), [0, 255, 0])
+    np.testing.assert_array_equal(color_at(0, 25), [0, 0, 255])
+    np.testing.assert_array_equal(color_at(-25, -25), [0, 0, 0])
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('renderer', ['mesh', 'bricks'])
+def test_shapes_cut_by_the_slice(make_napari_viewer, renderer):
+    """In a 2D view of 3D shapes, bricks draw the cut of a shape across the
+    slice: a square standing edge-on (in the plane x = 50) is a line at the
+    slice z = 60. Meshes only draw shapes in the slice (none here)."""
+    get_settings().experimental.shapes_renderer = renderer
+    viewer = make_napari_viewer(show=True)
+    a = np.array([[50, 20, 20], [50, 20, 80], [50, 80, 80], [50, 80, 20]])
+    b = np.array([[20, 20, 50], [20, 80, 50], [80, 80, 50], [80, 20, 50]])
+    layer = viewer.add_shapes(
+        [a, b],
+        shape_type='polygon',
+        face_color=['red', 'blue'],
+        edge_width=0,
+        opacity=1,
+    )
+    viewer.dims.set_point(0, 60)
+    viewer.reset_view()
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+    canvas = viewer.window._qt_viewer.canvas
+    node = canvas.layer_to_visual[layer].node
+    scale = screenshot.shape[0] / canvas.size[0]
+
+    def pixel(row, col):
+        c, r = node.get_transform('visual', 'canvas').map([col, row, 0])[:2]
+        return screenshot[int(r * scale), int(c * scale), :3]
+
+    # (along the cut, at any row of the square; nothing beside it)
+    on_line = np.array([pixel(row, 50) for row in (30, 50, 70)])
+    beside = np.array([pixel(row, 40) for row in (30, 50, 70)])
+    np.testing.assert_array_equal(beside, 0)
+    if renderer == 'bricks':
+        assert np.all(on_line[:, 2] > 100)
+        assert np.all(on_line[:, 0] == 0)
+    else:
+        np.testing.assert_array_equal(on_line, 0)
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize(('offset', 'pixel'), [(1e4, 1e-5), (1e6, 1e-3)])
+def test_shapes_precision_far_from_origin(make_napari_viewer, offset, pixel):
+    """Shapes far from the origin stay exact when zoomed in a lot (bricks
+    renderer).
+
+    Each pixel is compared with the polygon (its float32 vertices, as stored
+    by the layer) mapped through the view transform in float64.
+    """
+    from matplotlib.path import Path
+    from scipy.ndimage import binary_dilation
+
+    # (the mesh renderer is not exact there)
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    canvas = viewer.window._qt_viewer.canvas
+    canvas.size = (200, 200)
+    corner = np.float64(np.float32(offset + 0.5))
+    size = max(100 * pixel, 4 * float(np.spacing(np.float32(offset))))
+    tri = corner + size * np.array([[0, 0], [1, 0.37], [0.2, 1]])
+    layer = viewer.add_shapes(
+        [tri.astype(np.float32)],
+        shape_type='polygon',
+        face_color='white',
+        edge_width=0,
+        opacity=1,
+    )
+    node = canvas.layer_to_visual[layer].node
+    target = layer.data[0][0] + 0.3 * (layer.data[0][1] - layer.data[0][0])
+    viewer.camera.zoom = 1 / pixel
+    viewer.camera.center = tuple(target)
+    # the camera lands near (not exactly at) its center: correct it from the
+    # actual transform, so that the edge is in view
+    for _ in range(3):
+        viewer.screenshot(canvas_only=True, flash=False)
+        to_visual = node.transforms.get_transform('framebuffer', 'visual')
+        w, h = canvas._scene_canvas.physical_size
+        c = to_visual.map([[w / 2, h / 2, 0, 1]])[0]
+        actual = (c[:2] / c[3])[::-1]
+        center = np.array(viewer.camera.center[-2:]) + target - actual
+        viewer.camera.center = tuple(center)
+
+    drawn = viewer.screenshot(canvas_only=True, flash=False)[..., 0] > 127
+    h, w = drawn.shape
+    to_visual = node.transforms.get_transform('framebuffer', 'visual')
+    rows, cols = np.mgrid[0:h, 0:w]
+    fb = np.column_stack(
+        [
+            cols.ravel() + 0.5,
+            h - (rows.ravel() + 0.5),
+            np.zeros(h * w),
+            np.ones(h * w),
+        ]
+    )
+    xy = to_visual.map(fb)
+    xy = xy[:, :2] / xy[:, 3:4]
+    verts = layer.data[0].astype(np.float64)[:, ::-1]
+    truth = Path(verts).contains_points(xy).reshape(h, w)
+    # the edge is in view
+    assert 0.01 < truth.mean() < 0.99
+    # (1 pixel around the edge is anti-aliased)
+    edge = binary_dilation(truth) & binary_dilation(~truth)
+    np.testing.assert_array_equal(drawn[~edge], truth[~edge])
+
+
+def test_shapes_are_drawn_once_data_is_added():
+    get_settings().experimental.shapes_renderer = 'bricks'
+    layer = Shapes()
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+
+    assert vispy_layer.node.shape_bricks.n_shapes == 0
+
+    layer.add(_SQUARE)
+    assert vispy_layer.node.shape_bricks.n_shapes == 1
+
+    layer.data = []
+    assert vispy_layer.node.shape_bricks.n_shapes == 0
+
+
+def test_3d_shapes_are_drawn_in_their_planes():
+    """Planar shapes are drawn in bricks (in any planes); the others as
+    lines."""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    square_z0 = np.pad(_SQUARE, ((0, 0), (1, 0)))
+    square_z5 = np.pad(_SQUARE, ((0, 0), (1, 0)), constant_values=5)
+    tilted = np.array([[0, 0, 0], [5, 10, 0], [5, 10, 10], [0, 0, 10]])
+    not_planar = np.array([[0, 0, 0], [5, 10, 0], [0, 10, 10], [5, 0, 10]])
+    layer = Shapes([square_z0, square_z5, tilted, not_planar])
+    layer._slice_dims(Dims(ndim=3, ndisplay=3))
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+
+    assert vispy_layer.node.shape_bricks.n_shapes == 3
+    assert vispy_layer.node.shape_edges.visible
+
+
+def test_renderer_switches_live():
+    """Changing the setting redraws existing layers with the other
+    renderer, and only the mesh renderer triangulates."""
+    layer = Shapes([_SQUARE, _SQUARE + 20], shape_type='polygon')
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+    node = vispy_layer.node
+    assert node.shape_faces.visible
+    assert node.shape_bricks.n_shapes == 0
+    assert len(layer._data_view._mesh.vertices) > 0
+
+    get_settings().experimental.shapes_renderer = 'bricks'
+    assert not node.shape_faces.visible
+    assert node.shape_bricks.n_shapes == 2
+    assert len(layer._data_view._mesh.vertices) == 0
+    assert all(len(s._face_vertices) == 0 for s in layer._data_view.shapes)
+    # (picking does not need the meshes)
+    assert layer._data_view.inside([5, 5]) == 0
+
+    layer.add(_SQUARE + 40, shape_type='polygon')
+    assert node.shape_bricks.n_shapes == 3
+
+    get_settings().experimental.shapes_renderer = 'mesh'
+    assert node.shape_faces.visible
+    assert node.shape_bricks.n_shapes == 0
+    assert len(layer._data_view._mesh.displayed_triangles) > 0

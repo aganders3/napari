@@ -15,8 +15,13 @@ from napari.layers.shapes._shapes_utils import (
     _save_failed_triangulation,
     find_planar_axis,
     is_collinear,
+    outline_segments,
+    path_plane,
     path_to_indices,
+    point_in_outline,
+    point_segment_distance,
     poly_to_indices,
+    ray_segment_distance,
     triangulate_edge,
     triangulate_face,
     triangulate_face_and_edges,
@@ -57,69 +62,6 @@ def _meshes_enabled() -> bool:
 def _is_orthogonal(transform: npt.NDArray) -> bool:
     """Check if a linear transform is a rotation and/or a reflection."""
     return np.allclose(transform @ transform.T, np.eye(transform.shape[0]))
-
-
-def _segments(path: npt.NDArray, closed: bool) -> tuple[npt.NDArray, ...]:
-    """Start and end points of the segments of a path."""
-    if closed and len(path) > 2:
-        return path, np.roll(path, -1, axis=0)
-    return path[:-1], path[1:]
-
-
-def _point_segment_distance(point, a, b) -> npt.NDArray:
-    """Distance from a point to each segment a-b."""
-    e = b - a
-    ee = np.maximum(np.einsum('ij,ij->i', e, e), 1e-30)
-    t = np.clip(np.einsum('ij,ij->i', point - a, e) / ee, 0, 1)
-    return np.linalg.norm(point - a - t[:, None] * e, axis=1)
-
-
-def _ray_segment_distance(position, direction, a, b):
-    """Distance from a ray to each segment a-b, and the ray parameter of
-    the closest point (direction: unit vector)."""
-    e = b - a
-    w0 = position - a
-    ee = np.einsum('ij,ij->i', e, e)
-    re = e @ direction
-    den = ee - re * re
-    s = np.where(
-        den > 1e-12 * np.maximum(ee, 1e-30),
-        (np.einsum('ij,ij->i', e, w0) - re * (w0 @ direction))
-        / np.where(den > 0, den, 1),
-        0.0,
-    )
-    s = np.clip(s, 0, 1)
-    q = a + s[:, None] * e
-    t = (q - position) @ direction
-    d = np.linalg.norm(position + t[:, None] * direction - q, axis=1)
-    return d, t
-
-
-def _inside_polygon(point, a, b) -> bool:
-    """Even-odd test of a 2D point against the edges a-b of a polygon."""
-    ay, by = a[:, 1], b[:, 1]
-    y = point[1]
-    crosses = (ay > y) != (by > y)
-    if not crosses.any():
-        return False
-    a, b = a[crosses], b[crosses]
-    x = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
-    return bool(np.count_nonzero(x > point[0]) % 2)
-
-
-def path_plane(path) -> tuple[npt.NDArray, npt.NDArray] | None:
-    """(point, unit normal) of the plane of a 3D path, or None if it is not
-    planar (or degenerate)."""
-    path = np.asarray(path, dtype=float)
-    if len(path) < 3:
-        return None
-    center = path.mean(axis=0)
-    _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
-    if sv[1] <= 1e-9 * max(sv[0], 1e-30):
-        return None  # collinear
-    if sv[2] > 1e-5 * sv[0]:
-        return None
-    return center, vt[2]
 
 
 class Shape(ABC):
@@ -392,10 +334,6 @@ class Shape(ABC):
         self._edge_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
         self._edge_offsets = np.empty((0, self.ndisplay), dtype=np.float32)
         self._edge_triangles = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
-
-    def _set_empty_meshes(self) -> None:
-        self._set_empty_edge()
-        self._set_empty_face()
 
     def _set_empty_face(self) -> None:
         self._face_vertices = np.empty((0, self.ndisplay), dtype=np.float32)
@@ -747,10 +685,17 @@ class Shape(ABC):
             )
         return outlines[key]
 
-    def _set_outline(self, data: CoordinateArray, closed: bool = True) -> None:
-        """Set the outline of the shape (the face is its inside, if filled)."""
+    def _set_outline(
+        self, data: CoordinateArray, *, closed: bool = True, face: bool = True
+    ) -> None:
+        """Store the outline and build meshes only for the mesh renderer."""
         self._edge_path = np.asarray(data)
         self._edge_closed = closed
+        if _meshes_enabled():
+            self._set_meshes(data, closed=closed, face=face)
+        else:
+            self._set_empty_edge()
+            self._set_empty_face()
 
     def _hit(self, coord: npt.NDArray) -> bool:
         """Whether a displayed 2D point is on the shape (its face if it is
@@ -759,11 +704,15 @@ class Shape(ABC):
         if len(path) < 2:
             return False
         coord = np.asarray(coord, dtype=float)
-        a, b = _segments(path, self._edge_closed)
-        if self._filled and self._edge_closed and _inside_polygon(coord, a, b):
+        a, b = outline_segments(path, self._edge_closed)
+        if (
+            self._filled
+            and self._edge_closed
+            and point_in_outline(coord, a, b)
+        ):
             return True
         hw = 0.5 * self.edge_width
-        return bool(np.any(_point_segment_distance(coord, a, b) <= hw))
+        return bool(np.any(point_segment_distance(coord, a, b) <= hw))
 
     def _plane(self) -> tuple[npt.NDArray, npt.NDArray] | None:
         """(point, unit normal) of the plane of a displayed 3D outline, or
@@ -792,11 +741,11 @@ class Shape(ABC):
                 hit = position + t * direction
                 # in the plane: drop its most normal axis
                 keep = np.delete(np.arange(3), np.argmax(np.abs(normal)))
-                a, b = _segments(path, True)
-                if _inside_polygon(hit[keep], a[:, keep], b[:, keep]):
+                a, b = outline_segments(path, True)
+                if point_in_outline(hit[keep], a[:, keep], b[:, keep]):
                     best = t
-        a, b = _segments(path, self._edge_closed)
-        d, t = _ray_segment_distance(position, direction, a, b)
+        a, b = outline_segments(path, self._edge_closed)
+        d, t = ray_segment_distance(position, direction, a, b)
         on = d <= 0.5 * self.edge_width
         if on.any():
             t_edge = float(t[on].min())

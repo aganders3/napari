@@ -110,6 +110,89 @@ def _fan_triangulation(
     return vertices, triangles  # pyrefly: ignore [bad-return]
 
 
+def outline_segments(
+    path: npt.NDArray, closed: bool
+) -> tuple[npt.NDArray, ...]:
+    """Start and end points of the segments of a path."""
+    if closed and len(path) > 2:
+        return path, np.roll(path, -1, axis=0)
+    return path[:-1], path[1:]
+
+
+def point_segment_distance(point, a, b) -> npt.NDArray:
+    """Distance from a point to each segment a-b."""
+    e = b - a
+    ee = np.maximum(np.einsum('ij,ij->i', e, e), 1e-30)
+    t = np.clip(np.einsum('ij,ij->i', point - a, e) / ee, 0, 1)
+    return np.linalg.norm(point - a - t[:, None] * e, axis=1)
+
+
+def ray_segment_distance(position, direction, a, b):
+    """Distance from a ray to each segment a-b, and the ray parameter of
+    the closest point (direction: unit vector)."""
+    e = b - a
+    w0 = position - a
+    ee = np.einsum('ij,ij->i', e, e)
+    re = e @ direction
+    den = ee - re * re
+    s = np.where(
+        den > 1e-12 * np.maximum(ee, 1e-30),
+        (np.einsum('ij,ij->i', e, w0) - re * (w0 @ direction))
+        / np.where(den > 0, den, 1),
+        0.0,
+    )
+    s = np.clip(s, 0, 1)
+    q = a + s[:, None] * e
+    t = (q - position) @ direction
+    d = np.linalg.norm(position + t[:, None] * direction - q, axis=1)
+    return d, t
+
+
+def point_in_outline(point, a, b) -> bool:
+    """Even-odd test of a 2D point against the edges a-b of a polygon."""
+    ay, by = a[:, 1], b[:, 1]
+    y = point[1]
+    crosses = (ay > y) != (by > y)
+    if not crosses.any():
+        return False
+    a, b = a[crosses], b[crosses]
+    x = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
+    return bool(np.count_nonzero(x > point[0]) % 2)
+
+
+def path_plane(path) -> tuple[npt.NDArray, npt.NDArray] | None:
+    """(point, unit normal) of the plane of a 3D path, or None if it is not
+    planar (or degenerate)."""
+    path = np.asarray(path, dtype=float)
+    if len(path) < 3:
+        return None
+    center = path.mean(axis=0)
+    _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
+    if sv[1] <= 1e-9 * max(sv[0], 1e-30):
+        return None  # collinear
+    if sv[2] > 1e-5 * sv[0]:
+        return None
+    return center, vt[2]
+
+
+def segments_cross_box(a, b, lo, hi) -> bool:
+    """Whether any of the 2D segments a-b crosses the box lo-hi."""
+    # (Liang-Barsky clipping of all the segments at once)
+    d = b - a
+    t0 = np.zeros(len(a))
+    t1 = np.ones(len(a))
+    ok = np.ones(len(a), dtype=bool)
+    for k in range(2):
+        for p, q in ((-d[:, k], a[:, k] - lo[k]), (d[:, k], hi[k] - a[:, k])):
+            par = p == 0
+            ok &= ~(par & (q < 0))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                r = np.where(par, 0.0, q / np.where(par, 1, p))
+            t0 = np.where(~par & (p < 0), np.maximum(t0, r), t0)
+            t1 = np.where(~par & (p > 0), np.minimum(t1, r), t1)
+    return bool(np.any(ok & (t0 <= t1)))
+
+
 def vectorized_lines_intersect(
     p1: npt.NDArray, q1: npt.NDArray, p2: npt.NDArray, q2: npt.NDArray
 ) -> npt.NDArray:

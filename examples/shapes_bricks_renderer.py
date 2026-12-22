@@ -20,11 +20,6 @@ Each layer shows one difference, in its own grid cell:
   below): bands for tilted shapes, lines for shapes seen edge-on, and
   dots or dashes where paths cross it, faded away from the slice.
 
-The text overlay shows the GPU memory of each layer: the buffers and
-textures of its visuals, for the current renderer. For small layers like
-these, bricks use more memory than meshes (their textures are allocated in
-rows of 4096 texels, with room for edits); with many shapes they use less.
-
 Use the controls to switch renderer and to set the thickness of the
 slice, and toggle 2D/3D with the button at the bottom left. The renderer
 is a napari setting (Preferences > Experimental); it is restored when the
@@ -35,8 +30,6 @@ viewer is closed.
 
 import numpy as np
 from magicgui import magicgui
-from qtpy.QtCore import QTimer
-from vispy import gloo
 
 import napari
 from napari.settings import get_settings
@@ -196,67 +189,6 @@ def controls(renderer: str = 'bricks', thickness: int = 0):
 
 
 viewer.window.add_dock_widget(controls, name='bricks renderer')
-
-
-def _gpu_objects(visual):
-    """The buffers and textures of the programs of a vispy visual."""
-    found = {}
-    multi = getattr(visual, 'shared_program', None)
-    programs = getattr(multi, '_programs', {})
-    if hasattr(programs, 'values'):
-        programs = programs.values()
-    for program in list(programs):
-        for value in list(program._user_variables.values()):
-            if isinstance(
-                value, (gloo.buffer.DataBuffer, gloo.texture.BaseTexture)
-            ):
-                found[id(value)] = value
-    return found.values()
-
-
-def _nbytes(obj):
-    if isinstance(obj, gloo.buffer.DataBuffer):
-        return obj.nbytes
-    fmt = str(getattr(obj, '_internalformat', '') or '')
-    per_channel = 4 if '32' in fmt else 2 if '16' in fmt else 1
-    return int(np.prod(obj.shape)) * per_channel
-
-
-def gpu_bytes(layer):
-    """GPU memory of the visible visuals of a layer (approximate: the
-    buffers and textures uploaded for its last draw)."""
-    # (private: the vispy visual of the layer)
-    node = viewer.window._qt_viewer.canvas.layer_to_visual[layer].node
-    return sum(
-        _nbytes(obj)
-        for sub in node._subvisuals
-        # (visible, and not empty)
-        if sub.visible and getattr(sub, 'n_shapes', 1)
-        for obj in _gpu_objects(sub)
-    )
-
-
-def update_overlay():
-    renderer = get_settings().experimental.shapes_renderer
-    margin = viewer.dims.margin_left[0]
-    lines = [
-        f'renderer: {renderer}    '
-        + (f'slice: +-{margin:g}' if margin else 'slice: thin'),
-        'GPU memory:',
-    ]
-    total = 0
-    for layer in viewer.layers:
-        n = gpu_bytes(layer)
-        total += n
-        lines.append(f'  {layer.name}: {n / 1e6:.2f} MB')
-    lines.append(f'  total: {total / 1e6:.2f} MB')
-    viewer.canvas.overlays.text.text = '\n'.join(lines)
-
-
-# (the GPU objects change when the canvas draws: poll them)
-timer = QTimer(controls.native)
-timer.timeout.connect(update_overlay)
-timer.start(500)
 
 if __name__ == '__main__':
     napari.run()

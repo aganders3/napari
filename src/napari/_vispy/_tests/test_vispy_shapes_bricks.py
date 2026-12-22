@@ -936,6 +936,40 @@ def test_edges_through_brick_centers(make_napari_viewer, corners):
     np.testing.assert_array_equal(drawn[~edge], truth[~edge])
 
 
+@skip_on_win_ci
+@skip_local_popups
+def test_long_lists_are_read_exactly(make_napari_viewer):
+    """(float32: i + 0.5 is rounded to a whole number from 2**23)"""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    viewer.window._qt_viewer.canvas.size = (200, 200)
+    t = np.linspace(0, 2 * np.pi, 60, endpoint=False)
+    circle = 50 + 40 * np.column_stack([np.sin(t), np.cos(t)])
+    layer = viewer.add_shapes(
+        [circle],
+        shape_type='polygon',
+        face_color='red',
+        edge_color='blue',
+        edge_width=2,
+    )
+    before = viewer.screenshot(canvas_only=True, flash=False)
+    canvas = viewer.window._qt_viewer.canvas
+    v = canvas.layer_to_visual[layer].node.shape_bricks
+    # the same lists again, further on
+    rows = (1 << 23) // sb._TEX_WIDTH + 2
+    data = np.zeros((rows * sb._TEX_WIDTH, 4), np.float32)
+    data[: len(v._d)] = v._d
+    v._d, v._top = data, (1 << 23) + 1
+    lists = sb.build_bricks(sb._subset(v._sh, np.arange(1)), v._grid)
+    rect = (np.zeros(3, np.int64), v._grid['n'] - 1)
+    assert v._append(lists, rect, upload=False)
+    v._tex = v._new_texture('data', 'tex', data.reshape(rows, -1, 4))
+    v._tex_bricks.set_data(sb._rows(v._bricks))
+    after = viewer.screenshot(canvas_only=True, flash=False)
+    assert len(np.unique(before[..., :3].reshape(-1, 3), axis=0)) > 2
+    np.testing.assert_array_equal(after, before)
+
+
 def test_ellipses_between_slices_keep_their_plane():
     """(their bounding box is rounded: it does not tell the plane)"""
     get_settings().experimental.shapes_renderer = 'bricks'

@@ -68,7 +68,9 @@ const int MAX_K = 16;
 // relative index of the entry mirrored within its coplanar group)
 vec2 texel_uv(float i, float width, vec2 inv_size) {
     float row = floor(i * inv_size.x);
-    return (vec2(i - row * width, row) + 0.5) * inv_size;
+    // (floor: else compilers may add the 0.5 to i, which rounds it from 2**23)
+    float col = floor(i - row * width);
+    return (vec2(col, row) + 0.5) * inv_size;
 }
 
 vec4 fetch(float i) {
@@ -358,7 +360,8 @@ void main() {
                 float dray2 = 1e30;
                 float stroke_t = 0.0;
                 bool stroke_at_plane = false;
-                float seg0 = floor(ent.y + 0.5);
+                // (as it is: adding 0.5 would round it to another texel from 2**23)
+                float seg0 = ent.y;
                 // Segments beyond rq can neither cross the fill query nor
                 // meet the stroke radius along the ray interval.
                 float rq = do_fill ? length(p) + 0.5 * pxs : 0.0;

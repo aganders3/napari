@@ -970,6 +970,30 @@ def test_long_lists_are_read_exactly(make_napari_viewer):
     np.testing.assert_array_equal(after, before)
 
 
+def test_flat_bricks_list_only_edges_near_them():
+    """(across the plane, not the thinnest axis; as many as estimated)"""
+    rng = np.random.default_rng(0)
+    t = np.linspace(0, 2 * np.pi, 40, endpoint=False)
+    circle = np.column_stack([np.sin(t), np.cos(t)])
+    paths = [c + 2 * circle for c in rng.uniform(0, 300, (3000, 2))]
+    sh = sb._gather([(np.eye(4), _path_data(paths))])
+    v3 = sb._aabb(sh, np.arange(len(paths)))[1]
+    grid = sb.make_grid(v3, sh['hw'], stack=sb._stack(sh))
+    b = grid['b']
+    assert grid['n'][2] == 1
+    assert b[2] > b[0]  # (thicker than wide)
+    out = sb.build_bricks(sh, grid)
+    texels = len(out['segs']) + 2 * len(out['ent'][0])
+    estimate = sb._estimate_texels(sh, sb._outlines(sh), grid)
+    assert estimate == pytest.approx(texels, rel=0.1)
+    # (the reference point is close to the center of the brick)
+    far = sb.point_segment_distance(
+        np.zeros(2), out['segs'][:, :2], out['segs'][:, 2:]
+    )
+    reach = 0.5 + grid['margin'] + 0.52 * np.hypot(b[0], b[1])
+    assert far.max() <= reach
+
+
 def test_ellipses_between_slices_keep_their_plane():
     """(their bounding box is rounded: it does not tell the plane)"""
     get_settings().experimental.shapes_renderer = 'bricks'

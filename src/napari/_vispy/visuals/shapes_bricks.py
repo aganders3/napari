@@ -398,17 +398,17 @@ def build_bricks(shapes, grid, rect=None):
     v3 = _to_3d(shapes, sid, verts)
 
     # --- edges (stroked; fill-only bridge pairs cancel) -> bricks nearby:
-    # within reach of the brick, exactly along its thinnest axis, and
-    # across it, from its center less half its diagonal there
+    # within reach of the brick, exactly along one axis (of the stack, else
+    # its thinnest), and across it, from its center less half its diagonal
     e = np.flatnonzero(kind > 1.5)
     a3, b3 = v3[e], v3[nxt[e]]
-    k = int(np.argmin(b))
+    ks = grid.get('stack')
+    k = int(np.argmin(b)) if ks is None else ks
     o2 = [i for i in range(3) if i != k]
     # (candidates: the bricks whose box, grown by that, meets the edge)
     grow = np.repeat(reach[sid[e]][:, None], 3, axis=1)
     grow[:, o2] += 0.5 * float(np.linalg.norm(b[o2]))
     # (a stack: along it, less far)
-    ks = grid.get('stack')
     if ks is not None:
         reach_s = (hw + grid['kmargin'])[sid[e]]
         grow[:, ks] = np.minimum(grow[:, ks], reach_s)
@@ -619,7 +619,10 @@ def _estimate_texels(sh, outlines, grid):
     rho = reach + 0.5 * float(np.linalg.norm(b[o2]))
     box = (wh[:, 0] + 2 * rho) * (wh[:, 1] + 2 * rho)
     if grid['stack'] is not None:
-        deep = 1.0 + 2.0 * np.minimum(hw + grid['kmargin'], reach) / b[k]
+        # (in the bricks of neighbouring planes too, if any)
+        deep = 1.0
+        if grid['n'][k] > 1:
+            deep += 2.0 * np.minimum(hw + grid['kmargin'], reach) / b[k]
         unit = float(np.prod(b[o2])) / deep
         around = 2 * rho * per
         end = np.pi * rho**2

@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from vispy import gloo
+from vispy.geometry import create_cube
 from vispy.visuals import Visual
 from vispy.visuals.filters import Alpha
 
@@ -49,19 +50,9 @@ _STACK_PLANES = 2
 _STACK_MARGIN = 0.25
 
 
-def _box_template():
-    """(corner, top) of the vertices of the outward-facing triangles of a box.
-
-    Corners 0..3 are counter-clockwise: (1, 1), (0, 1), (0, 0), (1, 0).
-    """
-    tris = []
-    for k in range(1, 3):
-        tris += [(0, 1), (k, 1), (k + 1, 1)]  # top (+z)
-        tris += [(0, 0), (k + 1, 0), (k, 0)]  # bottom (-z)
-    for k in range(4):
-        k1 = (k + 1) % 4
-        tris += [(k, 0), (k1, 0), (k1, 1), (k, 0), (k1, 1), (k, 1)]
-    return np.array(tris, dtype=np.float32)
+# Vispy supplies outward-facing triangles for a cube centered at zero.
+_cube, _faces, _ = create_cube()
+_PROXY_VERTICES = 0.5 * (_cube['position'][_faces.ravel()] + 1.0)
 
 
 def flatten(paths):
@@ -723,7 +714,7 @@ class ShapesBricksVisual(Visual):
         super().__init__(vcode=VERTEX_SHADER, fcode=FRAGMENT_SHADER)
         self._draw_mode = 'triangles'
         p = self.shared_program
-        p['a_corner'] = gloo.VertexBuffer(_box_template())
+        p['a_corner'] = gloo.VertexBuffer(_PROXY_VERTICES)
         self.set_gl_state('translucent', depth_test=True)
         self._box = None
         self._sh = None

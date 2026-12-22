@@ -6,12 +6,9 @@ VERTEX_SHADER = """
 uniform vec3 u_lo;
 uniform vec3 u_hi;
 uniform mat4 u_vis_to_render;
-attribute vec2 a_corner;
+attribute vec3 a_corner;
 void main() {
-    float k = a_corner.x;
-    float u = (k < 0.5 || k > 2.5) ? 1.0 : 0.0;
-    float v = k < 1.5 ? 1.0 : 0.0;
-    vec3 pos = mix(u_lo, u_hi, vec3(u, v, a_corner.y));
+    vec3 pos = mix(u_lo, u_hi, a_corner);
     gl_Position = u_vis_to_render * vec4(pos, 1.0);
 }
 """
@@ -25,8 +22,7 @@ uniform vec2 u_tex_inv;
 uniform sampler2D u_bricks;
 uniform float u_bricks_width;
 uniform vec2 u_bricks_inv;
-// the anchor (the origin of rays and positions here): in brick u_ca (exact),
-// at u_fa in it
+// Integer brick and fractional position of the visual-space ray anchor.
 uniform vec3 u_ca;
 uniform vec3 u_fa;
 uniform vec3 u_b;  // the size of a brick (x, y, z)
@@ -44,8 +40,7 @@ uniform sampler2D u_coarse;
 uniform float u_coarse_width;
 uniform vec2 u_coarse_inv;
 uniform vec3 u_nc;
-// a slab (if u_slab.w > 0.5): its axis (unit), its range along it (from the
-// anchor); hits fade by u_fade from its middle to its ends
+// Slab axis, enabled flag, and anchor-relative limits.
 uniform vec4 u_slab;
 uniform vec2 u_slab_range;
 uniform float u_fade;
@@ -55,14 +50,11 @@ uniform vec4 u_stack;
 uniform float u_hw_max;
 // the depth of all the fragments (framebuffer z; > 1.5: of their hits)
 uniform float u_flat_depth;
-// shapes being dragged (if u_move.w > 0.5; flagged in their first texel):
-// drawn translated by u_move.xyz, from the bricks they were built in (a
-// grid one brick deep, seen along it: one brick per pixel)
+// Offset and enabled flag for a drag in a one-brick-deep grid.
 uniform vec4 u_move;
 // A slab meeting at most one plane can composite in list order.
 uniform bool u_one_plane;
-// > 0.5: the slab is along the stack axis (only the entries of its planes:
-// sorted by plane, the .w of their first texel, then found by a search)
+// A slab along the stack axis can binary-search the brick's plane list.
 uniform float u_slab_stack;
 
 const int MAX_K = 16;
@@ -74,23 +66,22 @@ const int MAX_K = 16;
 // inside), first segment, segments, plane offset; the reference point (the
 // brick center projected onto the plane), from the brick center;
 // relative index of the entry mirrored within its coplanar group)
-vec4 fetch(float i) {
-    float row = floor(i * u_tex_inv.x);
-    float col = i - row * u_tex_width;
-    return texture2D(u_data, (vec2(col, row) + 0.5) * u_tex_inv);
+vec2 texel_uv(float i, float width, vec2 inv_size) {
+    float row = floor(i * inv_size.x);
+    return (vec2(i - row * width, row) + 0.5) * inv_size;
 }
 
-// the bricks and the blocks: one texel each, in rows (linear index)
+vec4 fetch(float i) {
+    return texture2D(u_data, texel_uv(i, u_tex_width, u_tex_inv));
+}
+
+// Each brick and coarse block occupies one texel.
 vec4 fetch_brick(float i) {
-    float row = floor(i * u_bricks_inv.x);
-    float col = i - row * u_bricks_width;
-    return texture2D(u_bricks, (vec2(col, row) + 0.5) * u_bricks_inv);
+    return texture2D(u_bricks, texel_uv(i, u_bricks_width, u_bricks_inv));
 }
 
 float fetch_block(float i) {
-    float row = floor(i * u_coarse_inv.x);
-    float col = i - row * u_coarse_width;
-    return texture2D(u_coarse, (vec2(col, row) + 0.5) * u_coarse_inv).x;
+    return texture2D(u_coarse, texel_uv(i, u_coarse_width, u_coarse_inv)).x;
 }
 
 vec3 from_fb(vec3 d) {
@@ -110,20 +101,33 @@ float px_at(float t) {
     return length(g_dn + (t / g_tf) * (g_df - g_dn));
 }
 
+// Off-plane fill coverage in screen pixels, including edge-on slab cuts.
+float slab_coverage(vec3 ray_point, vec3 plane_point, vec3 normal,
+                    float ray_normal, float pixel_size) {
+    float distance = abs(dot(normal, ray_point - plane_point));
+    float projected_normal = sqrt(max(1.0 - ray_normal * ray_normal, 1e-12));
+    return clamp(1.5 - distance / (projected_normal * pixel_size), 0.0, 1.0);
+}
+
+float slab_fade(vec3 ray_point, float slab_mid, float slab_half) {
+    float distance = abs(dot(u_slab.xyz, ray_point) - slab_mid);
+    return 1.0 - u_fade * clamp(distance / slab_half, 0.0, 1.0);
+}
+
 // Ordered hits blend immediately. Otherwise insert the hit into the brick's
 // depth-sorted list. The final slot absorbs overflow.
 #define EMIT_HIT() \
     if (ordered) { \
         acc.rgb += (1.0 - acc.a) * rgb; \
         acc.a += (1.0 - acc.a) * a; \
-        t_hit = min(t_hit, tt); \
+        t_hit = min(t_hit, hit_t); \
         opaque = acc.a > 0.998; \
         continue; \
     } \
     int j = nk; \
     for (int jj = 0; jj < MAX_K; jj++) { \
         if (j <= 0) break; \
-        if (!(tk[j - 1] > tt || (tk[j - 1] == tt && sk[j - 1] < shape))) \
+        if (!(tk[j - 1] > hit_t || (tk[j - 1] == hit_t && sk[j - 1] < shape))) \
             break; \
         col[j] = col[j - 1]; \
         tk[j] = tk[j - 1]; \
@@ -131,7 +135,7 @@ float px_at(float t) {
         j--; \
     } \
     col[j] = vec4(rgb, a); \
-    tk[j] = tt; \
+    tk[j] = hit_t; \
     sk[j] = shape; \
     nk++; \
     if (nk > MAX_K) { \
@@ -140,7 +144,7 @@ float px_at(float t) {
     }
 
 void main() {
-    // the ray from the depth of the anchor (t = 0), relative to it
+    // Form the view ray in anchor-relative visual coordinates.
     vec2 px = gl_FragCoord.xy - u_fb_anchor.xy;
     vec3 ro = from_fb(vec3(px, 0.0));
     vec3 fa = from_fb(vec3(px, u_dz));
@@ -156,7 +160,7 @@ void main() {
     float t_near = dot(from_fb(vec3(px, -1.0 - u_fb_anchor.z)) - ro, rd);
     float t_far = dot(from_fb(vec3(px, 1.0 - u_fb_anchor.z)) - ro, rd);
 
-    // the ray in bricks, and its part in the grid
+    // Clip the ray to the grid in brick coordinates.
     vec3 o = ro / u_b + u_ca + u_fa;
     vec3 d = rd / u_b;
     float t0 = t_near;
@@ -174,7 +178,7 @@ void main() {
             t1 = min(t1, max(ta, tb));
         }
     }
-    // and in the slab
+    // Clip to the displayed slab in visual coordinates.
     bool slab = u_slab.w > 0.5;
     float ts0 = -1e30;
     float ts1 = 1e30;
@@ -206,16 +210,12 @@ void main() {
     float slack = 1e-5 * length(u_n * u_b);
     vec4 acc = vec4(0.0);
     float t_hit = 1e30;
-    // the nearest MAX_K contributions of the brick, sorted as they come
-    // (one more slot: the overflow is merged under the last one)
+    // Sorted hits in this brick, plus a temporary slot for overflow.
     vec4 col[MAX_K + 1];
     float tk[MAX_K + 1];
     float sk[MAX_K + 1];
-    // A contributing stroke point is no farther from the shape plane than
-    // the stroke radius plus antialiasing. If that bound lies within
-    // u_margin along the ray, the hit is assigned to the plane's brick and
-    // its compositing depth is the plane depth. Then the list is already
-    // in depth order (reversing plane order when seen from the other side).
+    // If all strokes hit within the ray's margin of their planes, the
+    // plane lists already give the compositing order.
     float ray_normal = dot(rd, u_stack.xyz);
     bool perpendicular = abs(ray_normal) == 1.0 && rd.xy == vec2(0.0);
     float px_max = max(px_at(t0), px_at(t1));
@@ -225,6 +225,7 @@ void main() {
             || (!slab && abs(ray_normal) * u_margin > stroke_reach + slack));
     vec3 cblk = vec3(-1.0);
     float coarse_n = 0.0;
+    // Walk occupied bricks front to back.
     for (int it = 0; it < 2048; it++) {
         // the block of 4x4x4 bricks: empty, jump past it
         vec3 blk = floor(c * 0.25);
@@ -273,54 +274,54 @@ void main() {
             && (sorted_by_plane || u_one_plane || bk.z == bk.w);
         bool opaque = false;
         for (int pass = 0; pass < 2; pass++) {
-            vec4 pbk = bk;
-            vec3 pbc = bc;
-            vec3 rro = ro;
-            float pcnt = cnt;
+            vec4 pass_brick = bk;
+            vec3 pass_center = bc;
+            vec3 pass_origin = ro;
+            float entry_count = cnt;
             if (pass == 0) {
                 if (u_move.w < 0.5 || it > 0) continue;
                 vec3 c2 = floor(o + 0.5 * (t_in + t_out) * d - u_move.xyz / u_b);
                 if (any(lessThan(c2, vec3(0.0))) || any(greaterThanEqual(c2, u_n))) continue;
-                pbk = fetch_brick((c2.z * u_n.y + c2.y) * u_n.x + c2.x);
-                pbc = (c2 + 0.5 - u_ca - u_fa) * u_b;
-                rro = ro - u_move.xyz;
-                pcnt = floor(pbk.y + 0.5);
+                pass_brick = fetch_brick((c2.z * u_n.y + c2.y) * u_n.x + c2.x);
+                pass_center = (c2 + 0.5 - u_ca - u_fa) * u_b;
+                pass_origin = ro - u_move.xyz;
+                entry_count = floor(pass_brick.y + 0.5);
             }
             // (a slab along the stack: only the run of entries of its
             // planes, sorted by plane, found by binary searches)
             float e0 = 0.0;
-            if (u_slab_stack > 0.5 && pass == 1 && pcnt > 0.0) {
-                float zc = dot(u_slab.xyz, pbc);
+            if (u_slab_stack > 0.5 && pass == 1 && entry_count > 0.0) {
+                float zc = dot(u_slab.xyz, pass_center);
                 float eps = 1e-5 * u_b.z;
                 vec2 zr = u_slab_range - zc + vec2(-eps, eps);
-                float l0 = 0.0, h0 = pcnt, l1 = 0.0, h1 = pcnt;
+                float l0 = 0.0, h0 = entry_count, l1 = 0.0, h1 = entry_count;
                 for (int i = 0; i < 24; i++) {
                     if (l0 >= h0 && l1 >= h1) break;
                     if (l0 < h0) {
                         float m = floor(0.5 * (l0 + h0));
-                        if (fetch(pbk.x + 2.0 * m).w < zr.x) l0 = m + 1.0; else h0 = m;
+                        if (fetch(pass_brick.x + 2.0 * m).w < zr.x) l0 = m + 1.0; else h0 = m;
                     }
                     if (l1 < h1) {
                         float m = floor(0.5 * (l1 + h1));
-                        if (fetch(pbk.x + 2.0 * m).w <= zr.y) l1 = m + 1.0; else h1 = m;
+                        if (fetch(pass_brick.x + 2.0 * m).w <= zr.y) l1 = m + 1.0; else h1 = m;
                     }
                 }
                 e0 = l0;
-                pcnt = max(l1 - l0, 0.0);
+                entry_count = max(l1 - l0, 0.0);
             }
             bool reverse_planes = sorted_by_plane && ray_normal < 0.0
                 && !u_one_plane && bk.z != bk.w;
             for (int e = 0; e < 65536; e++) {
-                if (float(e) >= pcnt || opaque) break;
-                float slot = reverse_planes ? pcnt - 1.0 - float(e) : float(e);
-                float ei = pbk.x + 2.0 * (e0 + slot);
+                if (float(e) >= entry_count || opaque) break;
+                float slot = reverse_planes ? entry_count - 1.0 - float(e) : float(e);
+                float ei = pass_brick.x + 2.0 * (e0 + slot);
                 if (reverse_planes) ei += 2.0 * fetch(ei + 1.0).w;
                 vec4 ent = fetch(ei);
                 float shape = floor(abs(ent.x) + 0.5) - 1.0;
                 float sh = SHAPE_TEXELS * shape;
                 // (the ray past the bounding ball of the shape: skip it)
                 vec4 ball = fetch(sh);
-                vec3 wc = ball.xyz - ag - rro;
+                vec3 wc = ball.xyz - ag - pass_origin;
                 float tc = dot(wc, rd);
                 vec3 pc = wc - tc * rd;
                 float rb = ball.w + 2.0 * px_at(clamp(tc + ball.w, t0, t1)) + slack;
@@ -329,32 +330,30 @@ void main() {
                 if ((pass == 0) != (s0.x > 0.5)) continue;
                 vec4 s1 = fetch(sh + 2.0);
                 vec3 UY = fetch(sh + 3.0).xyz;
-                vec3 R = pbc + fetch(ei + 1.0).xyz;
+                vec3 R = pass_center + fetch(ei + 1.0).xyz;
                 vec3 UX = s1.xyz;
                 vec3 N = u_stack.w > 0.5 ? u_stack.xyz : cross(UX, UY);
                 float hw0 = s0.w;
                 float dn = dot(N, rd);
-                float tp = abs(dn) > 1e-9 ? dot(N, R - rro) / dn : 1e30;
-                // the fill point: the plane hit, or (a slab) the point of the
-                // ray in the slab nearest to the plane
-                float tq = tp;
+                float plane_t = abs(dn) > 1e-9 ? dot(N, R - pass_origin) / dn : 1e30;
+                // Fill at the plane hit or its nearest point in the slab.
+                float fill_t = plane_t;
                 if (slab) {
-                    tq = abs(dn) > 1e-6 ? clamp(tp, ts0, ts1) : 0.5 * (ts0 + ts1);
+                    fill_t = abs(dn) > 1e-6 ? clamp(plane_t, ts0, ts1) : 0.5 * (ts0 + ts1);
                 }
-                bool home = tq >= t_in && tq < t_out;
-                if (sorted_by_plane && !home) continue;
-                if (!home) {
-                    // the ray in the brick, all on one side of the plane, too
-                    // far for a stroke
-                    float s_in = dot(N, rro + t_in * rd - R);
-                    float s_out = dot(N, rro + t_out * rd - R);
+                bool owns_fill = fill_t >= t_in && fill_t < t_out;
+                if (sorted_by_plane && !owns_fill) continue;
+                if (!owns_fill) {
+                    // Reject a brick whose ray interval stays beyond the stroke.
+                    float s_in = dot(N, pass_origin + t_in * rd - R);
+                    float s_out = dot(N, pass_origin + t_out * rd - R);
                     float px_far = px_at(t_out);
                     if (s_in * s_out > 0.0
                         && min(abs(s_in), abs(s_out)) > hw0 + px_far) continue;
                 }
                 float fa = s0.y * u_opacity;
                 float ea = s0.z * u_opacity;
-                bool do_fill = home && s1.w > 0.5 && fa > 0.0;
+                bool do_fill = owns_fill && s1.w > 0.5 && fa > 0.0;
                 bool do_stroke = hw0 > 0.0 && ea > 0.0;
                 if (!do_fill && !do_stroke) continue;
                 float n_seg = floor(ent.z + 0.5);
@@ -362,41 +361,35 @@ void main() {
                 // Interior brick fast-path (no segments nearby)
                 if (n_seg < 0.5) {
                     if (!do_fill || !inside) continue;
-                    float pxs = px_at(tq);
+                    float pxs = px_at(fill_t);
                     float cover = 1.0;
-                    if (tq != tp) {
-                        float sd = abs(dot(N, rro + tq * rd - R));
-                        float sn = sqrt(max(1.0 - dn * dn, 1e-12));
-                        cover = clamp(1.5 - sd / (sn * pxs), 0.0, 1.0);
+                    if (fill_t != plane_t) {
+                        cover = slab_coverage(pass_origin + fill_t * rd, R, N, dn, pxs);
                     }
                     float a = fa * cover;
                     if (a <= 0.0) continue;
                     vec3 rgb = a * fetch(sh + 4.0).rgb;
-                    float tt = tq;
+                    float hit_t = fill_t;
                     if (slab && u_fade > 0.0) {
-                        float sd = abs(dot(u_slab.xyz, rro + tt * rd) - s_mid);
-                        float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
+                        float f = slab_fade(pass_origin + hit_t * rd, s_mid, s_half);
                         a *= f;
                         rgb *= f;
                     }
                     EMIT_HIT();
                     continue;
                 }
-                float pxs = px_at(home ? tq : 0.5 * (t_in + t_out));
-                // (off the plane, in a slab: covered by the distance to it, on
-                // the screen; edge-on cuts at least a pixel wide)
+                float pxs = px_at(owns_fill ? fill_t : 0.5 * (t_in + t_out));
+                // Antialias the slab cut in screen space.
                 float cover = 1.0;
-                if (do_fill && tq != tp) {
-                    float sd = abs(dot(N, rro + tq * rd - R));
-                    float sn = sqrt(max(1.0 - dn * dn, 1e-12));
-                    cover = clamp(1.5 - sd / (sn * pxs), 0.0, 1.0);
+                if (do_fill && fill_t != plane_t) {
+                    cover = slab_coverage(pass_origin + fill_t * rd, R, N, dn, pxs);
                     do_fill = cover > 0.0;
                     if (!do_fill && !do_stroke) continue;
                 }
-                vec3 rel = rro - R;
-                vec3 rop = vec3(dot(rel, UX), dot(rel, UY), dot(rel, N));
-                vec3 rdp = vec3(dot(rd, UX), dot(rd, UY), dn);
-                vec2 p = rop.xy + tq * rdp.xy;
+                vec3 rel = pass_origin - R;
+                vec3 local_origin = vec3(dot(rel, UX), dot(rel, UY), dot(rel, N));
+                vec3 local_direction = vec3(dot(rd, UX), dot(rd, UY), dn);
+                vec2 p = local_origin.xy + fill_t * local_direction.xy;
                 // (the reference point is the origin of the segments)
                 vec2 ref = vec2(0.0);
                 // the plane along the slab axis (strokes are cut to the slab)
@@ -405,38 +398,33 @@ void main() {
                 float auy = dot(u_slab.xyz, UY);
                 float d2p = 1e30;
                 float dray2 = 1e30;
-                float tray = 0.0;
-                bool ray_at = false;
+                float stroke_t = 0.0;
+                bool stroke_at_plane = false;
                 float seg0 = floor(ent.y + 0.5);
-                // the segments are sorted by distance from the reference
-                // point: past rq, none can change the result. The fill: a
-                // crossing of p -> ref, or within the antialiasing of p. The
-                // stroke: within reach of the ray's points it may take, in
-                // the plane (along [ta, tb]; at the ends of the ray, any)
+                // Segments beyond rq can neither cross the fill query nor
+                // meet the stroke radius along the ray interval.
                 float rq = do_fill ? length(p) + 0.5 * pxs : 0.0;
-                if (do_stroke && tq == tp && abs(dn) > 1e-6) {
+                if (do_stroke && fill_t == plane_t && abs(dn) > 1e-6) {
                     // On the shape plane, the ray's stroke cylinder cuts an
                     // ellipse with major radius equal to radius / |dot(N, rd)|.
                     float reach = max(hw0, 0.5 * px_max) + 0.5 * px_max;
                     rq = max(rq, length(p) + reach / abs(dn));
                 } else if (do_stroke) {
-                    float ta = home ? min(t_in, tq - u_margin) : t_in;
-                    float tb = home ? max(t_out, tq + u_margin) : t_out;
+                    float ta = owns_fill ? min(t_in, fill_t - u_margin) : t_in;
+                    float tb = owns_fill ? max(t_out, fill_t + u_margin) : t_out;
                     float pe = max(px_at(max(ta, t0)), px_at(min(tb, t1)));
-                    float rs = max(length(rop.xy + ta * rdp.xy),
-                                   length(rop.xy + tb * rdp.xy));
+                    float rs = max(length(local_origin.xy + ta * local_direction.xy),
+                                   length(local_origin.xy + tb * local_direction.xy));
                     if (t_in <= t0 || t_out >= t1) {
-                        float g = length(u_n * u_b) + length(rop);
-                        rs = max(rs, length(rop.xy) + g * length(rdp.xy));
+                        float g = length(u_n * u_b) + length(local_origin);
+                        rs = max(rs, length(local_origin.xy) + g * length(local_direction.xy));
                     }
                     rq = max(rq, rs + max(hw0, 0.5 * pe) + pe);
                 }
                 // (float32 rounding of the order)
                 rq += 1e-5 * length(u_b);
                 float rq2 = rq * rq;
-                float srow = floor(seg0 * u_tex_inv.x);
-                float scol = seg0 - srow * u_tex_width;
-                vec2 suv = (vec2(scol, srow) + 0.5) * u_tex_inv;
+                vec2 suv = texel_uv(seg0, u_tex_width, u_tex_inv);
                 for (int k = 0; k < 1048576; k++) {
                     if (float(k) >= n_seg) break;
                     vec4 ab = texture2D(u_data, suv);
@@ -476,26 +464,25 @@ void main() {
                         if (q_lo > q_hi) continue;
                         vec3 A = vec3(a, 0.0);
                         vec3 E = vec3(ev, 0.0);
-                        vec3 w0 = rop - A;
-                        float re = dot(rdp, E);
+                        vec3 w0 = local_origin - A;
+                        float re = dot(local_direction, E);
                         float den = ee - re * re;
                         float sq = den > 1e-9 * ee
-                            ? clamp((dot(E, w0) - re * dot(rdp, w0)) / den, q_lo, q_hi)
+                            ? clamp((dot(E, w0) - re * dot(local_direction, w0)) / den, q_lo, q_hi)
                             : q_lo;
                         vec3 q = A + sq * E;
-                        float t = dot(q - rop, rdp);
-                        vec3 delta = rop + t * rdp - q;
+                        float t = dot(q - local_origin, local_direction);
+                        vec3 delta = local_origin + t * local_direction - q;
                         float dist2 = dot(delta, delta);
-                        // a point of the stroke at the plane: the brick of the
-                        // plane hit (with the fill); else the brick of t
-                        // (within the margin: that brick lists this edge)
-                        bool at_plane = abs(t - tq) <= u_margin;
+                        // The plane's brick owns nearby stroke hits. Otherwise
+                        // the brick containing the stroke hit owns it.
+                        bool at_plane = abs(t - fill_t) <= u_margin;
                         t = clamp(t, t0, t1);
-                        bool mine = at_plane ? home : (t >= t_in && t < t_out);
+                        bool mine = at_plane ? owns_fill : (t >= t_in && t < t_out);
                         if (mine && dist2 < dray2) {
                             dray2 = dist2;
-                            tray = t;
-                            ray_at = at_plane;
+                            stroke_t = t;
+                            stroke_at_plane = at_plane;
                         }
                     }
                 }
@@ -507,7 +494,7 @@ void main() {
                 }
                 float edge_a = 0.0;
                 if (do_stroke) {
-                    float pe = px_at(tray);
+                    float pe = px_at(stroke_t);
                     float hwe = max(hw0, 0.5 * pe);
                     edge_a = ea * min(hw0 / hwe, 1.0)
                         * clamp(0.5 - (sqrt(dray2) - hwe) / pe, 0.0, 1.0);
@@ -517,13 +504,10 @@ void main() {
                 vec3 rgb = vec3(0.0);
                 if (edge_a > 0.0) rgb += edge_a * fetch(sh + 5.0).rgb;
                 if (fill_a > 0.0) rgb += (1.0 - edge_a) * fill_a * fetch(sh + 4.0).rgb;
-                // (a stack, a stroke at its plane: at the plane, as its fill,
-                // so that the shapes of a plane are in their order, as when
-                // composited in it, see ordered)
-                float tt = fill_a > 0.0 || (ray_at && u_stack.w > 0.5) ? tq : tray;
+                // A stack's near-plane strokes share the fill depth and order.
+                float hit_t = fill_a > 0.0 || (stroke_at_plane && u_stack.w > 0.5) ? fill_t : stroke_t;
                 if (slab && u_fade > 0.0) {
-                    float sd = abs(dot(u_slab.xyz, rro + tt * rd) - s_mid);
-                    float f = 1.0 - u_fade * clamp(sd / s_half, 0.0, 1.0);
+                    float f = slab_fade(pass_origin + hit_t * rd, s_mid, s_half);
                     a *= f;
                     rgb *= f;
                 }
@@ -552,6 +536,7 @@ void main() {
         if (any(lessThan(c, vec3(0.0))) || any(greaterThanEqual(c, u_n))) break;
         t_in = t_out;
     }
+    // Convert premultiplied RGB for the visual and write its nearest depth.
     if (acc.a <= 1.0 / 512.0) discard;
     gl_FragColor = vec4(acc.rgb / acc.a, acc.a);
     if (u_flat_depth > 1.5) {

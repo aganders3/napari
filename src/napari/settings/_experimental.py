@@ -8,10 +8,7 @@ from napari.utils.colormap_backend import (
     set_backend as set_colormap_backend,
 )
 from napari.utils.events import Event
-from napari.utils.shapes_renderer import (
-    ShapesRenderer,
-    set_renderer as set_shapes_renderer,
-)
+from napari.utils.shapes_renderer import ShapesRenderer
 from napari.utils.triangulation_backend import (
     TriangulationBackend,
     set_backend as set_triangulation_backend,
@@ -39,8 +36,6 @@ class ExperimentalSettings(EventedSettings):
         self.events.triangulation_backend(value=self.triangulation_backend)
         self.events.colormap_backend.connect(_update_colormap_backend)
         self.events.colormap_backend(value=self.colormap_backend)
-        self.events.shapes_renderer.connect(_update_shapes_renderer)
-        self.events.shapes_renderer(value=self.shapes_renderer)
 
     async_: bool = Field(
         False,
@@ -172,11 +167,6 @@ def _update_triangulation_backend(event: Event) -> None:
     experimental: ExperimentalSettings = event.source
 
     set_triangulation_backend(experimental.triangulation_backend)
-
-
-def _update_shapes_renderer(event: Event) -> None:
-    experimental: ExperimentalSettings = event.source
-    set_shapes_renderer(experimental.shapes_renderer)
 
 
 def _update_colormap_backend(event: Event) -> None:

@@ -54,8 +54,8 @@ uniform float u_flat_depth;
 uniform vec4 u_move;
 // A slab meeting at most one plane can composite in list order.
 uniform bool u_one_plane;
-// A slab along the stack axis can binary-search the brick's plane list.
-uniform bool u_slab_stack;
+// anchor-relative visual -> the coordinates of the clipping planes
+uniform mat4 u_vis_to_clip;
 
 const int MAX_K = 16;
 
@@ -93,6 +93,11 @@ float orient(vec2 a, vec2 b, vec2 c) {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
+// Whether a point is on the hidden side of a clipping plane.
+bool clipped(vec3 point) {
+    return $clip_with_planes((u_vis_to_clip * vec4(point, 1.0)).xyz) < 0.0;
+}
+
 vec3 g_dn;
 vec3 g_df;
 float g_tf;
@@ -113,35 +118,6 @@ float slab_fade(vec3 ray_point, float slab_mid, float slab_half) {
     float distance = abs(ray_point.z - slab_mid);
     return 1.0 - u_fade * clamp(distance / slab_half, 0.0, 1.0);
 }
-
-// Ordered hits blend immediately. Otherwise insert the hit into the brick's
-// depth-sorted list. The final slot absorbs overflow.
-#define EMIT_HIT() \
-    if (ordered) { \
-        acc.rgb += (1.0 - acc.a) * rgb; \
-        acc.a += (1.0 - acc.a) * a; \
-        t_hit = min(t_hit, hit_t); \
-        opaque = acc.a > 0.998; \
-        continue; \
-    } \
-    int j = nk; \
-    for (int jj = 0; jj < MAX_K; jj++) { \
-        if (j <= 0) break; \
-        if (!(tk[j - 1] > hit_t || (tk[j - 1] == hit_t && sk[j - 1] < shape))) \
-            break; \
-        col[j] = col[j - 1]; \
-        tk[j] = tk[j - 1]; \
-        sk[j] = sk[j - 1]; \
-        j--; \
-    } \
-    col[j] = vec4(rgb, a); \
-    tk[j] = hit_t; \
-    sk[j] = shape; \
-    nk++; \
-    if (nk > MAX_K) { \
-        col[MAX_K - 1] += (1.0 - col[MAX_K - 1].a) * col[MAX_K]; \
-        nk = MAX_K; \
-    }
 
 void main() {
     // Form the view ray in anchor-relative visual coordinates.
@@ -289,7 +265,7 @@ void main() {
             // (a slab along the stack: only the run of entries of its
             // planes, sorted by plane, found by binary searches)
             float e0 = 0.0;
-            if (u_slab_stack && pass == 1 && entry_count > 0.0) {
+            if (u_slab && u_stack.z > 0.5 && pass == 1 && entry_count > 0.0) {
                 float zc = pass_center.z;
                 float eps = 1e-5 * u_b.z;
                 vec2 zr = u_slab_range - zc + vec2(-eps, eps);
@@ -352,31 +328,14 @@ void main() {
                 }
                 float fa = s0.y * u_opacity;
                 float ea = s0.z * u_opacity;
-                bool do_fill = owns_fill && s1.w > 0.5 && fa > 0.0;
+                bool do_fill = owns_fill && s1.w > 0.5 && fa > 0.0
+                    && !clipped(ro + fill_t * rd);
                 bool do_stroke = hw0 > 0.0 && ea > 0.0;
                 if (!do_fill && !do_stroke) continue;
                 float n_seg = floor(ent.z + 0.5);
                 bool inside = ent.x < 0.0;
-                // Interior brick fast-path (no segments nearby)
-                if (n_seg < 0.5) {
-                    if (!do_fill || !inside) continue;
-                    float pxs = px_at(fill_t);
-                    float cover = 1.0;
-                    if (fill_t != plane_t) {
-                        cover = slab_coverage(pass_origin + fill_t * rd, R, N, dn, pxs);
-                    }
-                    float a = fa * cover;
-                    if (a <= 0.0) continue;
-                    vec3 rgb = a * fetch(sh + 4.0).rgb;
-                    float hit_t = fill_t;
-                    if (u_slab && u_fade > 0.0) {
-                        float f = slab_fade(pass_origin + hit_t * rd, s_mid, s_half);
-                        a *= f;
-                        rgb *= f;
-                    }
-                    EMIT_HIT();
-                    continue;
-                }
+                // (no segments nearby: only the inside of a fill shows)
+                if (n_seg < 0.5 && !(do_fill && inside)) continue;
                 float pxs = px_at(owns_fill ? fill_t : 0.5 * (t_in + t_out));
                 // Antialias the slab cut in screen space.
                 float cover = 1.0;
@@ -478,7 +437,7 @@ void main() {
                         bool at_plane = abs(t - fill_t) <= u_margin;
                         t = clamp(t, t0, t1);
                         bool mine = at_plane ? owns_fill : (t >= t_in && t < t_out);
-                        if (mine && dist2 < dray2) {
+                        if (mine && dist2 < dray2 && !clipped(ro + t * rd)) {
                             dray2 = dist2;
                             stroke_t = t;
                             stroke_at_plane = at_plane;
@@ -503,14 +462,41 @@ void main() {
                 vec3 rgb = vec3(0.0);
                 if (edge_a > 0.0) rgb += edge_a * fetch(sh + 5.0).rgb;
                 if (fill_a > 0.0) rgb += (1.0 - edge_a) * fill_a * fetch(sh + 4.0).rgb;
-                // A stack's near-plane strokes share the fill depth and order.
-                float hit_t = fill_a > 0.0 || (stroke_at_plane && u_stack.w > 0.5) ? fill_t : stroke_t;
+                // Strokes near their plane share its depth, so that shapes in
+                // one plane are composited in their order.
+                float hit_t = fill_a > 0.0 || stroke_at_plane ? fill_t : stroke_t;
                 if (u_slab && u_fade > 0.0) {
                     float f = slab_fade(pass_origin + hit_t * rd, s_mid, s_half);
                     a *= f;
                     rgb *= f;
                 }
-                EMIT_HIT();
+                // Ordered hits blend immediately. Otherwise insert the hit into
+                // the brick's depth-sorted list. The final slot absorbs overflow.
+                if (ordered) {
+                    acc.rgb += (1.0 - acc.a) * rgb;
+                    acc.a += (1.0 - acc.a) * a;
+                    t_hit = min(t_hit, hit_t);
+                    opaque = acc.a > 0.998;
+                    continue;
+                }
+                int j = nk;
+                for (int jj = 0; jj < MAX_K; jj++) {
+                    if (j <= 0) break;
+                    if (!(tk[j - 1] > hit_t || (tk[j - 1] == hit_t && sk[j - 1] < shape)))
+                        break;
+                    col[j] = col[j - 1];
+                    tk[j] = tk[j - 1];
+                    sk[j] = sk[j - 1];
+                    j--;
+                }
+                col[j] = vec4(rgb, a);
+                tk[j] = hit_t;
+                sk[j] = shape;
+                nk++;
+                if (nk > MAX_K) {
+                    col[MAX_K - 1] += (1.0 - col[MAX_K - 1].a) * col[MAX_K];
+                    nk = MAX_K;
+                }
             }
         }
 

@@ -33,7 +33,8 @@ from napari.layers.shapes.shape_types import (
     CoordinateArray,
     TriangleArray,
 )
-from napari.utils.shapes_renderer import ShapesRenderer, get_renderer
+from napari.settings import get_settings
+from napari.utils.shapes_renderer import ShapesRenderer
 from napari.utils.triangulation_backend import TriangulationBackend
 
 try:
@@ -54,7 +55,8 @@ TRIANGULATION_BACKEND = TriangulationBackend.pure_python
 
 def _meshes_enabled() -> bool:
     """Whether shapes are triangulated (only the mesh renderer needs it)."""
-    return ShapesRenderer.mesh == get_renderer()
+    renderer = get_settings().experimental.shapes_renderer
+    return renderer == ShapesRenderer.mesh
 
 
 def _is_orthogonal(transform: npt.NDArray) -> bool:
@@ -687,11 +689,22 @@ class Shape(ABC):
             ),
         )
 
-    def _set_outline(self, data: CoordinateArray, *, face: bool) -> None:
-        """Store the outline and build meshes only for the mesh renderer."""
+    def _set_outline(
+        self,
+        data: CoordinateArray,
+        *,
+        face: bool = False,
+        face_mesh: tuple[CoordinateArray, TriangleArray] | None = None,
+    ) -> None:
+        """Store the outline and build meshes only for the mesh renderer.
+
+        face: triangulate the face; or face_mesh: its (vertices, triangles).
+        """
         self._edge_path = np.asarray(data)
         if _meshes_enabled():
             self._set_meshes(data, closed=self._closed, face=face)
+            if face_mesh is not None:
+                self._face_vertices, self._face_triangles = face_mesh
         else:
             self._set_empty_edge()
             self._set_empty_face()
@@ -709,14 +722,11 @@ class Shape(ABC):
         hw = 0.5 * self.edge_width
         return bool(np.any(point_segment_distance(coord, a, b) <= hw))
 
-    def _plane(self) -> tuple[npt.NDArray, npt.NDArray] | None:
-        """(point, unit normal) of the plane of a displayed 3D outline, or
-        None if it is not planar (or degenerate); cached with the outline."""
-        cached = self.__dict__.get('_edge_plane')
-        if cached is None or cached[0] is not self._edge_path:
-            cached = (self._edge_path, path_plane(self._edge_path))
-            self.__dict__['_edge_plane'] = cached
-        return cached[1]
+    @property
+    def _tube_radius(self) -> float:
+        """The radius of the edges drawn in 3D: the mesh renderer draws them
+        twice as wide as the edge width."""
+        return self.edge_width * (1.0 if _meshes_enabled() else 0.5)
 
     def _intersect_ray(
         self, position: npt.NDArray, direction: npt.NDArray
@@ -726,8 +736,11 @@ class Shape(ABC):
         path = np.asarray(self._edge_path, dtype=float)
         if len(path) < 2:
             return None
+        a, b = outline_segments(path, self._closed)
         best = None
-        plane = self._plane() if self._filled and self._closed else None
+        plane = None
+        if self._filled and self._closed:
+            plane = self._cached('displayed_plane', lambda: path_plane(path))
         if plane is not None:
             point, normal = plane
             dn = direction @ normal
@@ -736,12 +749,10 @@ class Shape(ABC):
                 hit = position + t * direction
                 # in the plane: drop its most normal axis
                 keep = np.delete(np.arange(3), np.argmax(np.abs(normal)))
-                a, b = outline_segments(path, True)
                 if point_in_outline(hit[keep], a[:, keep], b[:, keep]):
                     best = t
-        a, b = outline_segments(path, self._closed)
         d, t = ray_segment_distance(position, direction, a, b)
-        on = d <= 0.5 * self.edge_width
+        on = d <= self._tube_radius
         if on.any():
             t_edge = float(t[on].min())
             best = t_edge if best is None else min(best, t_edge)

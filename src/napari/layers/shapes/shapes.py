@@ -580,10 +580,8 @@ class Shapes(Layer):
         self._selected_data.events.items_changed.connect(
             self._clean_outline_cache
         )
-        # (after the setting updated the renderer: see
-        # napari.settings._experimental)
         get_settings().experimental.events.shapes_renderer.connect(
-            self._on_renderer_change, position='last'
+            self._on_renderer_change
         )
 
         self._status = self.mode

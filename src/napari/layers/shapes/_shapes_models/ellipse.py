@@ -101,11 +101,7 @@ class Ellipse(Shape):
         vertices, triangles = triangulate_ellipse(self.data_displayed)
         # (the first vertex is the center, the last one repeats the first
         # vertex of the outline)
-        outline = vertices[1:-1]
-        self._set_outline(outline, face=False)
-        if _meshes_enabled():
-            self._face_vertices = vertices
-            self._face_triangles = triangles
+        self._set_outline(vertices[1:-1], face_mesh=(vertices, triangles))
         # The data displayed are in this case the four corners
         self._box = rectangle_to_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
 

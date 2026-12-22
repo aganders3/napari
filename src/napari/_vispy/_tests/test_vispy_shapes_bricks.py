@@ -1,3 +1,5 @@
+from functools import partial
+
 import numpy as np
 import pytest
 
@@ -7,6 +9,7 @@ from napari._vispy.utils.qt_font import FontInfo
 from napari._vispy.visuals import shapes_bricks as sb
 from napari.components import Dims
 from napari.layers import Shapes
+from napari.layers.shapes._shapes_utils import point_in_outline
 from napari.settings import get_settings
 
 _SQUARE = np.array([[0, 0], [0, 10], [10, 10], [10, 0]])
@@ -20,6 +23,9 @@ def _path_data(paths, *, fill=(1, 1, 1, 1), **extra):
         'fill_color': np.tile(fill, (n, 1)),
         'edge_color': np.ones((n, 4)),
         'edge_width': np.ones(n),
+        'z': np.zeros(n),
+        'sources': paths,
+        'order': np.arange(n),
         **extra,
     }
 
@@ -90,9 +96,7 @@ def test_incremental_edits_match_a_full_build(tilt):
     def planes():
         def data(ks):
             subset = [paths[k] for k in ks]
-            return _path_data(
-                subset, fill=(1, 0, 0, 0.5), sources=subset, z=z[ks]
-            )
+            return _path_data(subset, fill=(1, 0, 0, 0.5), z=z[ks])
 
         half = n // 2
         return [
@@ -127,9 +131,7 @@ def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
     paths = [big] + small
 
     def planes():
-        data = _path_data(
-            list(paths), fill=(1, 0, 0, 0.5), sources=list(paths)
-        )
+        data = _path_data(list(paths), fill=(1, 0, 0, 0.5))
         return [(np.eye(4), data)]
 
     v = sb.ShapesBricksVisual()
@@ -164,9 +166,7 @@ def test_dragged_shapes_are_drawn_offset_until_they_settle():
     ]
 
     def planes():
-        data = _path_data(
-            list(paths), fill=(1, 0, 0, 0.5), sources=list(paths)
-        )
+        data = _path_data(list(paths), fill=(1, 0, 0, 0.5))
         return [(np.eye(4), data)]
 
     v = sb.ShapesBricksVisual()
@@ -206,13 +206,22 @@ def test_dragged_shapes_are_drawn_offset_until_they_settle():
 )
 def test_bricks_are_used_with_the_bricks_renderer(renderer, ndisplay, bricks):
     get_settings().experimental.shapes_renderer = renderer
-    square = np.array([[0, 0], [0, 10], [10, 10], [10, 0]])
-    layer = Shapes([np.c_[np.full(4, z), square] for z in (0, 5)])
+    layer = Shapes([np.c_[np.full(4, z), _SQUARE] for z in (0, 5)])
     layer._slice_dims(Dims(ndim=3, ndisplay=ndisplay))
     vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
     node = vispy_layer.node
     assert (node.shape_bricks.n_shapes > 0) == bool(bricks)
     assert node.shape_faces.visible != bool(bricks)
+
+
+def _pixel(viewer, screenshot, row, col, z=0):
+    """The color of a screenshot at data coordinates of the first layer."""
+    canvas = viewer.window._qt_viewer.canvas
+    node = canvas.layer_to_visual[viewer.layers[0]].node
+    pos = node.get_transform('visual', 'canvas').map([col, row, z])
+    c, r = pos[:2] / pos[3]
+    scale = screenshot.shape[0] / canvas.size[0]
+    return screenshot[int(r * scale), int(c * scale), :3]
 
 
 def _crossing_squares():
@@ -346,16 +355,10 @@ def test_inside_matches_testing_every_edge():
     # (points on the same grid as the vertices: many level with them)
     ps = rng.integers(0, n_s, 2000)
     p = np.round(rng.uniform(-2, 22, (2000, 2)) * 2) / 2
-    expected = np.zeros(len(p), bool)
-    for i in range(len(p)):
-        if not closed[ps[i]]:
-            continue
-        m = es == ps[i]
-        ay, by_ = a[m, 1], b[m, 1]
-        cross = (ay > p[i, 1]) != (by_ > p[i, 1])
-        with np.errstate(divide='ignore', invalid='ignore'):
-            x = a[m, 0] + (p[i, 1] - ay) * (b[m, 0] - a[m, 0]) / (by_ - ay)
-        expected[i] = bool((cross & (x > p[i, 0])).sum() & 1)
+    expected = [
+        closed[i] and point_in_outline(q, a[es == i], b[es == i])
+        for q, i in zip(p, ps, strict=True)
+    ]
     np.testing.assert_array_equal(
         sb._inside(p, ps, a, b, es, closed), expected
     )
@@ -543,7 +546,7 @@ def test_stack_bricks_list_their_planes_sorted():
 
 def test_stack_edit_can_invalidate_exact_alignment():
     path = np.array([[0.0, 0.0], [10, 0], [0, 10]])
-    data = _path_data([path], sources=[path])
+    data = _path_data([path])
     visual = sb.ShapesBricksVisual()
     plane = np.eye(4)
     visual.set_planes([(plane, data)])
@@ -584,17 +587,7 @@ def test_shapes_fill_edge_and_order(make_napari_viewer, renderer):
     get_settings().experimental.shapes_renderer = renderer
     screenshot = viewer.screenshot(canvas_only=True, flash=False)
 
-    def color_at(row, col):
-        # data coordinates to screenshot pixels
-        pos = np.array([row, col, 1])
-        canvas = viewer.window._qt_viewer.canvas
-        world_to_canvas = canvas.layer_to_visual[viewer.layers[0]].node
-        r, c = world_to_canvas.get_transform('visual', 'canvas').map(
-            pos[[1, 0, 2]]
-        )[:2][::-1]
-        scale = screenshot.shape[0] / canvas.size[0]
-        return screenshot[int(r * scale), int(c * scale), :3]
-
+    color_at = partial(_pixel, viewer, screenshot)
     np.testing.assert_array_equal(color_at(25, 25), [255, 0, 0])
     # the second shape is on top where they overlap
     np.testing.assert_array_equal(color_at(75, 75), [0, 255, 0])
@@ -612,10 +605,8 @@ def test_shapes_cut_by_the_slice(make_napari_viewer, renderer):
     slice z = 60. Meshes only draw shapes in the slice (none here)."""
     get_settings().experimental.shapes_renderer = renderer
     viewer = make_napari_viewer(show=True)
-    a = np.array([[50, 20, 20], [50, 20, 80], [50, 80, 80], [50, 80, 20]])
-    b = np.array([[20, 20, 50], [20, 80, 50], [80, 80, 50], [80, 20, 50]])
-    layer = viewer.add_shapes(
-        [a, b],
+    viewer.add_shapes(
+        _crossing_squares().data,
         shape_type='polygon',
         face_color=['red', 'blue'],
         edge_width=0,
@@ -624,14 +615,7 @@ def test_shapes_cut_by_the_slice(make_napari_viewer, renderer):
     viewer.dims.set_point(0, 60)
     viewer.reset_view()
     screenshot = viewer.screenshot(canvas_only=True, flash=False)
-    canvas = viewer.window._qt_viewer.canvas
-    node = canvas.layer_to_visual[layer].node
-    scale = screenshot.shape[0] / canvas.size[0]
-
-    def pixel(row, col):
-        c, r = node.get_transform('visual', 'canvas').map([col, row, 0])[:2]
-        return screenshot[int(r * scale), int(c * scale), :3]
-
+    pixel = partial(_pixel, viewer, screenshot)
     # (along the cut, at any row of the square; nothing beside it)
     on_line = np.array([pixel(row, 50) for row in (30, 50, 70)])
     beside = np.array([pixel(row, 40) for row in (30, 50, 70)])
@@ -737,6 +721,136 @@ def test_3d_shapes_are_drawn_in_their_planes():
 
     assert vispy_layer.node.shape_bricks.n_shapes == 3
     assert vispy_layer.node.shape_edges.visible
+
+
+def test_layers_edited_while_hidden_are_redrawn():
+    """(also if the slice moved: not only the slab of the cached bricks)"""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    layer = _crossing_squares()
+    dims = Dims(ndim=3, ndisplay=3, range=((0, 100, 1),) * 3)
+    layer._slice_dims(dims)
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+    bricks = vispy_layer.node.shape_bricks
+    dims.ndisplay = 2
+    dims.point = (50, 0, 0)
+    layer._slice_dims(dims)
+    assert bricks.n_shapes == 2
+    layer.visible = False
+    layer.data = layer.data[:1]
+    dims.point = (52, 0, 0)
+    layer._slice_dims(dims)
+    layer.visible = True
+    assert bricks.n_shapes == 1
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('shape_type', ['path', 'polygon'])
+def test_outlines_that_double_back_are_drawn(make_napari_viewer, shape_type):
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    viewer.add_shapes(
+        [np.array([[0, 0], [0, 50], [0, 100], [0, 50], [0, 0]])],
+        shape_type=shape_type,
+        edge_color='red',
+        edge_width=10,
+        opacity=1,
+    )
+    viewer.reset_view()
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+    np.testing.assert_array_equal(
+        _pixel(viewer, screenshot, 0, 75), [255, 0, 0]
+    )
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('wall', [False, True])
+@pytest.mark.parametrize('ndisplay', [2, 3])
+def test_shapes_in_a_plane_are_drawn_in_order(
+    make_napari_viewer, ndisplay, wall
+):
+    """A line below a square, and one above it, in the plane z = 5 (and a
+    shape in another plane, or none)."""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    shapes = [
+        [[5, 30, 0], [5, 30, 100]],
+        [[5, 10, 10], [5, 10, 90], [5, 90, 90], [5, 90, 10]],
+        [[5, 70, 0], [5, 70, 100]],
+        [[0, 120, 0], [0, 120, 100], [9, 120, 100], [9, 120, 0]],
+    ][: 3 + wall]
+    viewer.add_shapes(
+        [np.array(s) for s in shapes],
+        shape_type=['line', 'polygon', 'line', 'polygon'][: 3 + wall],
+        face_color='blue',
+        edge_color=['red', 'blue', 'lime', 'blue'][: 3 + wall],
+        edge_width=8,
+        opacity=1,
+    )
+    viewer.dims.set_point(0, 5)
+    # (the switch to 3D is drawn from the bricks of the 2D view)
+    viewer.dims.ndisplay = ndisplay
+    viewer.reset_view()
+    if ndisplay == 3:
+        viewer.camera.set_view_direction((1, 0.4, 0.2), (0, -1, 0))
+    screenshot = viewer.screenshot(canvas_only=True, flash=False)
+    color_at = partial(_pixel, viewer, screenshot, z=5)
+    np.testing.assert_array_equal(color_at(30, 50), [0, 0, 255])
+    np.testing.assert_array_equal(color_at(70, 50), [0, 255, 0])
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize('renderer', ['mesh', 'bricks'])
+def test_clipping_planes_cut_shapes(make_napari_viewer, renderer):
+    """The side of a plane that its normal points to is kept, where the
+    shape is (not the box around the bricks)."""
+    get_settings().experimental.shapes_renderer = renderer
+    viewer = make_napari_viewer(show=True, ndisplay=3)
+    layer = viewer.add_shapes(
+        [np.insert(_SQUARE * 10, 0, z, axis=1) for z in (0, 40)],
+        shape_type='polygon',
+        face_color=['red', 'blue'],
+        edge_width=0,
+        opacity=1,
+    )
+    viewer.reset_view()
+    viewer.camera.set_view_direction((1, 0.7, 0.4), (0, -1, 0))
+
+    def drawn():
+        screenshot = viewer.screenshot(canvas_only=True, flash=False)
+        return [
+            tuple(_pixel(viewer, screenshot, 80, col) > 0) for col in (45, 55)
+        ]
+
+    red = (True, False, False)
+    assert drawn() == [red, red]
+    plane = {'position': (0, 50, 50), 'normal': (0, 0, 1), 'enabled': True}
+    layer.experimental_clipping_planes = [plane]
+    assert drawn()[1] == red
+    assert drawn()[0] != red
+    layer.experimental_clipping_planes = [
+        plane,
+        {**plane, 'normal': (0, 0, -1), 'position': (0, 50, 52)},
+    ]
+    assert red not in drawn()
+    layer.experimental_clipping_planes = []
+    assert drawn() == [red, red]
+
+
+def test_ellipses_between_slices_keep_their_plane():
+    """(their bounding box is rounded: it does not tell the plane)"""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    flat = np.insert(_SQUARE.astype(float), 0, 2.4, axis=1)
+    tilted = np.insert(_SQUARE.astype(float), 0, [0.1, 0.1, 0.4, 0.4], axis=1)
+    layer = Shapes([flat, tilted], shape_type='ellipse')
+    layer._slice_dims(Dims(ndim=3, ndisplay=3))
+    bricks = VispyShapesLayer(layer, font_info=FontInfo()).node.shape_bricks
+    normal = np.abs(np.cross(bricks._sh['ux'], bricks._sh['uy'])[:, 2])
+    order = np.argsort(normal)
+    np.testing.assert_allclose(bricks._sh['o'][order[1], 2], 2.4, atol=1e-6)
+    assert normal[order[0]] < 1 - 1e-4
 
 
 def test_renderer_switches_live():

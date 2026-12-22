@@ -12,7 +12,7 @@ from napari._vispy.utils.text import _has_visible_text, update_text
 from napari._vispy.visuals.shapes import ShapesVisual
 from napari.settings import get_settings
 from napari.utils.events import disconnect_events
-from napari.utils.shapes_renderer import ShapesRenderer, get_renderer
+from napari.utils.shapes_renderer import ShapesRenderer
 
 if typing.TYPE_CHECKING:
     from napari._vispy.utils.qt_font import FontInfo
@@ -48,7 +48,7 @@ class VispyShapesLayer(VispyBaseLayer):
         self._on_data_change()
 
     def _on_data_change(self) -> None:
-        renderer = get_renderer()
+        renderer = get_settings().experimental.shapes_renderer
         if renderer != self._renderer:
             # (the other renderer's visuals: cleared once, when switching)
             if renderer == ShapesRenderer.mesh:
@@ -89,6 +89,11 @@ class VispyShapesLayer(VispyBaseLayer):
             vertices=vertices, faces=faces, face_colors=colors
         )
         self.node.shape_faces.visible = has_faces
+
+    def _on_visible_change(self) -> None:
+        super()._on_visible_change()
+        if not self.layer.visible:
+            self._bricks._was_visible = False
 
     def _on_highlight_change(self) -> None:
         if len(self.layer.selected_data) > 1000:

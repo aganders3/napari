@@ -1909,6 +1909,10 @@ class ShapeList:
         lo, hi = self._bounding_boxes
         if not len(lo):
             return None, None
+        visible = self._visible_shapes
+        # (the boxes include half the edge width: see Shape._tube_radius)
+        grow = 0.5 * max(shape.edge_width for _, shape in visible)
+        lo, hi = lo - grow, hi + grow
         # (the shapes whose boxes the ray goes through; along an axis it is
         # parallel to, in the box or not)
         step = np.where(direction == 0, 1e-300, direction)
@@ -1916,7 +1920,6 @@ class ShapeList:
             t0, t1 = (lo - position) / step, (hi - position) / step
         enter = np.minimum(t0, t1).max(axis=1)
         near = np.flatnonzero(enter <= np.maximum(t0, t1).min(axis=1))
-        visible = self._visible_shapes
         best_t, best_index = np.inf, None
         # (nearest box first: none further can be hit before the best hit)
         for i in near[np.argsort(enter[near], kind='stable')]:

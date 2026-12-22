@@ -3,7 +3,8 @@ import numpy.testing as npt
 import pytest
 
 from napari.layers.shapes._shape_list import ShapeList
-from napari.layers.shapes._shapes_models import Path, Polygon, Rectangle
+from napari.layers.shapes._shapes_models import Line, Path, Polygon, Rectangle
+from napari.settings import get_settings
 
 
 @pytest.fixture
@@ -747,3 +748,14 @@ def test_inside_3d():
     assert shape_list._inside_3d(
         np.array([2, 5, -10]), np.array([0, 0, 1])
     ) == (None, None)
+
+
+@pytest.mark.parametrize(('renderer', 'radius'), [('mesh', 10), ('bricks', 5)])
+def test_inside_3d_picks_all_of_a_drawn_edge(renderer, radius):
+    """(the mesh renderer draws tubes twice as wide as the edge width)"""
+    get_settings().experimental.shapes_renderer = renderer
+    line = Line(np.array([[0, 0, 0], [0, 0, 50]]), edge_width=10, ndisplay=3)
+    shape_list = ShapeList([line], ndisplay=3)
+    for offset, hit in ((radius - 0.5, 0), (radius + 0.5, None)):
+        index, _ = shape_list._inside_3d([-50, offset, 25], [1, 0, 0])
+        assert index == hit

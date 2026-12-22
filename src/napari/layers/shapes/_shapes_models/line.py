@@ -74,7 +74,7 @@ class Line(Shape):
         """Update the data that is to be displayed."""
         # For path connect every all data
         self._clean_cache()
-        self._set_outline(self.data_displayed, face=False)
+        self._set_outline(self.data_displayed)
         # in this case we have only 2D data (based on docstring)
         self._box = create_box(self.data_displayed)  # pyrefly: ignore [bad-argument-type]
 

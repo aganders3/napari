@@ -24,6 +24,7 @@ from vispy import gloo
 from vispy.geometry import create_cube
 from vispy.visuals import Visual
 from vispy.visuals.filters import Alpha
+from vispy.visuals.filters.clipping_planes import PlanesClipper
 
 from napari._vispy.visuals._shapes_bricks_shader import (
     FRAGMENT_SHADER,
@@ -68,26 +69,26 @@ def _path_edges(lengths):
     """Per-path start indices and the next vertex for each closed outline."""
     ends = np.cumsum(lengths)
     starts = ends - lengths
-    nonempty = lengths > 0
     next_vertex = np.arange(1, ends[-1] + 1)
-    next_vertex[ends[nonempty] - 1] = starts[nonempty]
+    next_vertex[ends - 1] = starts
     return starts, next_vertex
 
 
-def _edge_kinds(verts, nxt, sid, valid, lengths):
+def _edge_kinds(verts, nxt, sid, valid, closed):
     """Kind of the edge from each vertex to the next one of its shape.
 
     0: no edge, 1: fill only, 2: fill and stroke. Edges that appear twice
-    in a shape (the bridges to holes) are not stroked: with an even number
+    in a closed shape (the bridges to holes) are not stroked: with an even number
     of them, all are 1 (and are left out of the cells: they cross any
-    segment an even number of times), with an odd number, all but one.
+    segment an even number of times), with an odd number, all but one. If
+    that leaves no edge to a shape (a line, out and back), all are stroked.
     """
     a_all, b_all = verts, verts[nxt]
     valid &= np.any(a_all != b_all, axis=1)
     kind = 2.0 * valid
     # Duplicate edges (either direction, same shape): hash the edges, then
     # compare exactly only those whose hashes collide.
-    cand = np.flatnonzero(valid & (lengths[sid] > 2))
+    cand = np.flatnonzero(valid & closed[sid])
     if len(cand):
         ab = np.ascontiguousarray(np.hstack([a_all[cand], b_all[cand]])).view(
             np.uint64
@@ -126,6 +127,8 @@ def _edge_kinds(verts, nxt, sid, valid, lengths):
             kind[maybe[counts[inv.ravel()] > 1]] = 1.0
             odd = (counts > 1) & (counts % 2 == 1)
             kind[maybe[first[odd]]] = 2.0
+            stroked = np.bincount(sid[kind > 1.5], minlength=len(closed))
+            kind[valid & (stroked[sid] == 0)] = 2.0
     return kind
 
 
@@ -240,8 +243,8 @@ def make_grid(
     stack=None,
     coarsen=1.0,
 ):
-    """Bricks (size b (x, y, z), from g0, n along x, y, z) around points v3,
-    with room for edits (_PAD).
+    """Bricks (size b (x, y, z), from g0 to g1, n along x, y, z) around points
+    v3, with room for edits (_PAD).
 
     stack: (axis, offsets) of shapes in planes normal to an axis: bricks one
     plane spacing thick along it (at most as thick as wide), the planes in
@@ -300,6 +303,7 @@ def make_grid(
         n = count(b)
     return {
         'g0': g0,
+        'g1': g0 + n * b,
         'b': b,
         'n': n,
         'margin': margin,
@@ -389,9 +393,8 @@ def build_bricks(shapes, grid, rect=None):
     first, nxt = _path_edges(lengths)
     sid = np.repeat(np.arange(n_s), lengths)
     valid = np.ones(len(verts), bool)
-    open_paths = (lengths > 0) & ~closed
-    valid[(first + lengths - 1)[open_paths]] = False
-    kind = _edge_kinds(verts, nxt, sid, valid, lengths)
+    valid[(first + lengths - 1)[~closed]] = False
+    kind = _edge_kinds(verts, nxt, sid, valid, closed)
     v3 = _to_3d(shapes, sid, verts)
 
     # --- edges (stroked; fill-only bridge pairs cancel) -> bricks nearby:
@@ -505,28 +508,25 @@ def build_bricks(shapes, grid, rect=None):
 
 
 def _boxes(points, lengths):
-    """(lo, hi) of the runs of points (lengths each; empty: inf, -inf)."""
-    lo = np.full((len(lengths), points.shape[1]), np.inf)
-    hi = np.full_like(lo, -np.inf)
-    ne = np.flatnonzero(lengths > 0)
-    if len(ne):
-        first = (np.cumsum(lengths) - lengths)[ne]
-        lo[ne] = np.minimum.reduceat(points, first, axis=0)
-        hi[ne] = np.maximum.reduceat(points, first, axis=0)
-    return lo, hi
+    """(lo, hi) of the runs of points (lengths each, none empty)."""
+    first = np.cumsum(lengths) - lengths
+    return (
+        np.minimum.reduceat(points, first, axis=0),
+        np.maximum.reduceat(points, first, axis=0),
+    )
 
 
 def _gather(planes):
-    """Per-shape arrays of all the stacks (in order), and their sources."""
+    """Per-shape arrays of all the stacks, and their sources, in draw order."""
     cols = {k: [] for k in ('o', 'ux', 'uy', 'closed', 'hw', 'fill', 'edge')}
-    paths, sources = [], []
+    paths, sources, order = [], [], []
     for matrix, data in planes:
         m = np.asarray(matrix, np.float64)
         ps = data['paths']
         k = len(ps)
-        z = data.get('z')
-        z = np.zeros(k) if z is None else np.asarray(z, np.float64)
-        org = (m @ np.column_stack([np.zeros((k, 2)), z, np.ones(k)]).T).T
+        org = (
+            m @ np.column_stack([np.zeros((k, 2)), data['z'], np.ones(k)]).T
+        ).T
         cols['o'].append(org[:, :3] / org[:, 3:])
         cols['ux'].append(np.tile(m[:3, 0], (k, 1)))
         cols['uy'].append(np.tile(m[:3, 1], (k, 1)))
@@ -541,11 +541,16 @@ def _gather(planes):
             np.asarray(data['edge_color'], np.float32).reshape(-1, 4)
         )
         paths += [np.asarray(q, np.float64).reshape(-1, 2) for q in ps]
-        src = data.get('sources')
-        sources += list(src) if src is not None else [None] * k
+        sources += data['sources']
+        order += list(data['order'])
     if not paths:
         return None
     sh = {k: np.concatenate(v) for k, v in cols.items()}
+    if len(planes) > 1:
+        by_order = np.argsort(order, kind='stable')
+        sh = {k: v[by_order] for k, v in sh.items()}
+        paths = [paths[i] for i in by_order]
+        sources = [sources[i] for i in by_order]
     sh['paths'] = paths
     sh['sources'] = sources
     return sh
@@ -580,34 +585,21 @@ def _balls(sh, ks, g0):
     """A bounding ball around each of shapes ks (including stroke):
     (center - g0, radius)."""
     verts, lengths = flatten([sh['paths'][k] for k in ks])
-    out = np.zeros((len(ks), 4))
-    out[:, 3] = -1.0
-    ne = np.flatnonzero(lengths > 0)
-    if len(ne):
-        first = (np.cumsum(lengths) - lengths)[ne]
-        lo, hi = _boxes(verts, lengths)
-        mid = 0.5 * (lo[ne] + hi[ne])
-        d2 = ((verts - np.repeat(mid, lengths[ne], axis=0)) ** 2).sum(1)
-        k = np.asarray(ks, np.int64)[ne]
-        out[ne, :3] = _to_3d(sh, k, mid) - g0
-        out[ne, 3] = np.sqrt(np.maximum.reduceat(d2, first)) + sh['hw'][k]
-    return out
+    lo, hi = _boxes(verts, lengths)
+    mid = 0.5 * (lo + hi)
+    d2 = ((verts - np.repeat(mid, lengths, axis=0)) ** 2).sum(1)
+    radius = np.sqrt(np.maximum.reduceat(d2, np.cumsum(lengths) - lengths))
+    return np.column_stack([_to_3d(sh, ks, mid) - g0, radius + sh['hw'][ks]])
 
 
 def _outlines(sh):
     """Per shape: (vertex count, perimeter, in-plane width & height)."""
     verts, lengths = flatten(sh['paths'])
-    per = np.zeros(len(lengths))
-    wh = np.zeros((len(lengths), 2))
-    ne = np.flatnonzero(lengths > 0)
-    if len(ne):
-        first, nxt = _path_edges(lengths)
-        diff = verts[nxt] - verts
-        edge = np.sqrt((diff * diff).sum(1))
-        per[ne] = np.add.reduceat(edge, first[ne])
-        lo, hi = _boxes(verts, lengths)
-        wh[ne] = hi[ne] - lo[ne]
-    return lengths, per, wh
+    first, nxt = _path_edges(lengths)
+    diff = verts[nxt] - verts
+    per = np.add.reduceat(np.sqrt((diff * diff).sum(1)), first)
+    lo, hi = _boxes(verts, lengths)
+    return lengths, per, hi - lo
 
 
 def _estimate_texels(sh, outlines, grid):
@@ -673,8 +665,7 @@ def _dirty_boxes(old, sh, changed, moved, margin, tol):
         elif len(pts):
             p3 = _to_3d(sh, k, pts)
             add(np.r_[p3.min(0), p3.max(0)], sh['hw'][k])
-    boxes = np.vstack(boxes)
-    return boxes[np.isfinite(boxes).all(1)]
+    return np.vstack(boxes)
 
 
 def _subset(sh, ks):
@@ -730,7 +721,6 @@ class ShapesBricksVisual(Visual):
         p = self.shared_program
         p['a_corner'] = gloo.VertexBuffer(_PROXY_VERTICES)
         self.set_gl_state('translucent', depth_test=True)
-        self._box = None
         self._sh = None
         self._grid = None
         self.last_edit = (
@@ -748,7 +738,17 @@ class ShapesBricksVisual(Visual):
         p['u_move'] = (0.0, 0.0, 0.0, 0.0)
         self._move = None  # (shapes dragged, the latest shapes)
         self._settle_timer = None
+        self._clipper = PlanesClipper()
+        self._clip_function = None
         self.freeze()
+
+    def attach(self, filt, view=None):
+        """Attach a filter. Clipping planes cut the shapes in the fragment
+        shader, not the box around them that is drawn."""
+        if isinstance(filt, PlanesClipper):
+            self._clipper = filt
+        else:
+            super().attach(filt, view)
 
     # --- data
 
@@ -761,6 +761,9 @@ class ShapesBricksVisual(Visual):
         """
         self._slab = None if limits is None else (*limits, fade)
         self._flat_view = bool(flat_view)
+        if not flat_view:
+            # (a drag is only drawn right looking along z)
+            self._settle()
         self.update()
 
     def set_planes(self, planes):
@@ -768,10 +771,11 @@ class ShapesBricksVisual(Visual):
 
         planes: (matrix, data) for each stack: matrix: 4x4 (orthonormal)
         planes (x, y, z = the offset of each shape) -> visual; data: dict of
-        paths ((N, 2) in the planes), closed, fill_color, edge_color,
-        edge_width, z (offset of each shape, or None) and sources (the
-        arrays the paths come from). Edits of a few shapes (by their
-        sources) rebuild only the bricks around them."""
+        paths ((N, 2) in the planes, N > 1), closed, fill_color, edge_color,
+        edge_width, z (offset of each shape), order (its place in the draw
+        order of all the stacks, bottom first) and sources (the arrays the
+        paths come from). Edits of a few shapes (by their sources) rebuild
+        only the bricks around them."""
         sh = _gather(planes)
         if self._try_move(sh):
             self.update()
@@ -779,7 +783,7 @@ class ShapesBricksVisual(Visual):
         self._set_shapes(sh)
 
     def _clear_bricks(self):
-        self._box = self._grid = None
+        self._grid = None
         self._d = self._bricks = np.empty((0, 4), np.float32)
         for tex in (self._tex, self._tex_bricks, self._tex_coarse):
             if tex is not None:
@@ -818,7 +822,7 @@ class ShapesBricksVisual(Visual):
         if not ids:
             return False
         grid = self._grid
-        if grid is None or grid['stack'] != 2 or grid['n'][2] != 1:
+        if grid['stack'] != 2 or grid['n'][2] != 1:
             return False
         # (float32 data: translations are exact to about 1e-7 of the
         # coordinates; the shapes are rebuilt exactly when they settle)
@@ -826,7 +830,7 @@ class ShapesBricksVisual(Visual):
         d = None
         for k in ids:
             a, b = old['paths'][k], sh['paths'][k]
-            if len(a) != len(b) or not len(a):
+            if len(a) != len(b):
                 return False
             dk = b[0] - a[0]
             if d is None:
@@ -837,10 +841,8 @@ class ShapesBricksVisual(Visual):
         # (staying in the grid)
         box = old['aabb'][ids]
         r = (sh['hw'][ids] + grid['margin'])[:, None]
-        g0 = grid['g0']
-        g1 = g0 + grid['n'] * grid['b']
-        if np.any(box[:, :3] + d3 - r < g0) or np.any(
-            box[:, 3:] + d3 + r > g1
+        if np.any(box[:, :3] + d3 - r < grid['g0']) or np.any(
+            box[:, 3:] + d3 + r > grid['g1']
         ):
             return False
         if self._move is None or self._move['ids'] != ids:
@@ -924,7 +926,6 @@ class ShapesBricksVisual(Visual):
         self._tex_coarse = None
         self._upload_coarse()
         self._sync_grid_uniforms()
-        self._box = (grid['g0'], grid['g0'] + n * grid['b'])
         self.last_edit = ('full', len(self._bricks))
 
     def _new_texture(self, name, prefix, rows):
@@ -1015,7 +1016,14 @@ class ShapesBricksVisual(Visual):
             g0, b = self._grid['g0'], self._grid['b']
             cell = _brick_ijk(ent_brick, n)[:, k]
             off = self._sh['o'][ent_shape, k] - (g0[k] + (cell + 0.5) * b[k])
-            order = np.lexsort((-ent_shape, off, ent_brick))
+            # (the shapes by plane, then last drawn first: a single integer
+            # key, already nearly sorted, is much faster than a lexsort)
+            o_k = self._sh['o'][:, k]
+            ids = np.arange(len(o_k))
+            rank = np.empty_like(ids)
+            rank[np.lexsort((-ids, o_k))] = ids
+            key = ent_brick * len(o_k) + rank[ent_shape]
+            order = np.argsort(key, kind='stable')
             ent_brick, ent_shape, inside = (
                 ent_brick[order],
                 ent_shape[order],
@@ -1079,12 +1087,12 @@ class ShapesBricksVisual(Visual):
 
     def _try_incremental(self, sh):
         old = self._sh
-        if old is None or self._grid is None:
+        if old is None:
             return False
-        n_old, n = len(old['paths']), len(sh['paths'])
-        if n not in (n_old, n_old + 1) or n > self._cap:
+        # (m old shapes, and at most one new)
+        m, n = len(old['paths']), len(sh['paths'])
+        if n not in (m, m + 1) or n > self._cap:
             return False
-        m = n_old
         grid = self._grid
         tol = 1e-9 * float(np.max(grid['n'] * grid['b']))
         # (moved to another plane, or a new width or closedness)
@@ -1096,11 +1104,7 @@ class ShapesBricksVisual(Visual):
             | np.any(np.abs(sh['uy'][:m] - old['uy'][:m]) > 1e-12, axis=1)
         )
         edited = np.array(
-            [
-                sh['sources'][k] is None
-                or sh['sources'][k] is not old['sources'][k]
-                for k in range(m)
-            ],
+            [sh['sources'][k] is not old['sources'][k] for k in range(m)],
             bool,
         )
         changed = np.flatnonzero(edited | moved).tolist()
@@ -1130,7 +1134,7 @@ class ShapesBricksVisual(Visual):
             box = sh['aabb'][changed]
             r = reach[changed][:, None]
             if np.any(box[:, :3] - r < g0) or np.any(
-                box[:, 3:] + r > g0 + nb * b
+                box[:, 3:] + r > grid['g1']
             ):
                 return False
         recolor = np.flatnonzero(
@@ -1209,7 +1213,8 @@ class ShapesBricksVisual(Visual):
                 f.fshader['alpha'] = float(a)
 
     def _draw_march(self, vis_to_fb, fb_to_render, opacity, flat_depth):
-        lo, hi = self._box
+        grid = self._grid
+        lo, hi = grid['g0'], grid['g1']
         if self._flat_view:
             kz = 1.0 / max(hi[2] - lo[2], 1e-30)
             vis_to_fb = vis_to_fb.copy()
@@ -1219,7 +1224,6 @@ class ShapesBricksVisual(Visual):
         p = self.shared_program
         # the anchor: near the view (the center of the framebuffer, at the
         # depth of the grid), in the grid; as a brick and a fraction of it
-        grid = self._grid
         fb_c = np.linalg.inv(fb_to_render) @ np.array([0.0, 0.0, 0.0, 1.0])
         z_c = _project(vis_to_fb, 0.5 * (lo + hi)[None])[0, 2]
         q = np.linalg.inv(vis_to_fb) @ np.array(
@@ -1256,7 +1260,6 @@ class ShapesBricksVisual(Visual):
         p['u_dz'] = float(dz) or 0.5
         p['u_one_plane'] = self._one_plane_in_slab()
         p['u_slab'] = self._slab is not None
-        p['u_slab_stack'] = self._slab is not None and grid['stack'] == 2
         if self._slab is not None:
             s_lo, s_hi, fade = self._slab
             p['u_slab_range'] = (s_lo - anchor[2], s_hi - anchor[2])
@@ -1268,12 +1271,28 @@ class ShapesBricksVisual(Visual):
         mapped = _project(vis_to_render, pts)
         det = np.linalg.det(mapped[1:] - mapped[0])
         p['u_opacity'] = opacity
+        self._sync_clipping_planes(to_anchor)
         with self.update_gl_state(
             cull_face=True,
             front_face='ccw' if det > 0 else 'cw',
             depth_func='lequal',
         ):
             super().draw()
+
+    def _sync_clipping_planes(self, to_anchor):
+        # (a new function when the number of planes changes)
+        function = self._clipper.fshader['clip_with_planes']
+        if function is not self._clip_function:
+            self._clip_function = function
+            self.shared_program.frag['clip_with_planes'] = function
+        vis_to_clip = _matrix(
+            self.transforms.get_transform('visual', self._clipper.coord_system)
+        )
+        if self._flat_view:
+            vis_to_clip[:, 2] = 0  # (2D views are drawn at z = 0)
+        self.shared_program['u_vis_to_clip'] = (
+            vis_to_clip @ to_anchor
+        ).T.astype(np.float32)
 
     def _one_plane_in_slab(self):
         """Whether the slab meets at most one plane of the stack (normal to

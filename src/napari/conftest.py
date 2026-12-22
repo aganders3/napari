@@ -266,11 +266,6 @@ def _fresh_settings(monkeypatch) -> None:
         'default',
         TriangulationBackend.fastest_available,
     )
-    from napari.utils import shapes_renderer
-
-    monkeypatch.setattr(
-        shapes_renderer, '_renderer', shapes_renderer.ShapesRenderer.mesh
-    )
 
     # calling save() with no config path is normally an error
     # here we just have save() return if called without a valid path

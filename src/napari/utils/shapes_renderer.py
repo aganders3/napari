@@ -10,8 +10,7 @@ class ShapesRenderer(StrEnum):
     @classmethod
     def _missing_(cls, value: object):
         if isinstance(value, str):
-            name = value.lower()
-            return cls.bricks if name == 'tiles' else cls.__members__.get(name)
+            return cls.__members__.get(value.lower())
         return None
 
 

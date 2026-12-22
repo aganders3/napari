@@ -136,8 +136,6 @@ class Shape(ABC):
         Nx(ndisplay) array of the vertices of the outline of the shape, as
         drawn (e.g. sampled along an ellipse or a spline). The face of a
         filled shape is the inside of its outline (even-odd rule).
-    _edge_closed : bool
-        Whether the outline is closed (from the last vertex to the first).
     """
 
     slice_key: np.ndarray[tuple[Literal[2], int], np.dtype[np.int64]]
@@ -169,7 +167,6 @@ class Shape(ABC):
         self._edge_path: CoordinateArray = np.empty(
             (0, self.ndisplay), dtype=np.float32
         )
-        self._edge_closed = True
         self._box: BoxArray = np.empty((9, 2), dtype=np.float32)
 
         self._closed = False
@@ -672,25 +669,29 @@ class Shape(ABC):
         (N, D))."""
         return data
 
+    def _cached(self, key, compute):
+        """compute(), cached until the shape changes."""
+        cache = self.__dict__.setdefault('_derived', {})
+        if key not in cache:
+            cache[key] = compute()
+        return cache[key]
+
     def _outline_in(self, dims) -> CoordinateArray:
         """The outline of the shape in dims (any number of them, in order;
         cached until the shape changes)."""
-        outlines = self.__dict__.setdefault('_outlines', {})
-        key = tuple(int(d) for d in dims)
-        if key not in outlines:
-            outlines[key] = np.asarray(
-                self._outline_points(self.data[:, list(key)]), dtype=float
-            )
-        return outlines[key]
+        dims = tuple(int(d) for d in dims)
+        return self._cached(
+            ('outline', dims),
+            lambda: np.asarray(
+                self._outline_points(self.data[:, list(dims)]), dtype=float
+            ),
+        )
 
-    def _set_outline(
-        self, data: CoordinateArray, *, closed: bool = True, face: bool = True
-    ) -> None:
+    def _set_outline(self, data: CoordinateArray, *, face: bool) -> None:
         """Store the outline and build meshes only for the mesh renderer."""
         self._edge_path = np.asarray(data)
-        self._edge_closed = closed
         if _meshes_enabled():
-            self._set_meshes(data, closed=closed, face=face)
+            self._set_meshes(data, closed=self._closed, face=face)
         else:
             self._set_empty_edge()
             self._set_empty_face()
@@ -702,12 +703,8 @@ class Shape(ABC):
         if len(path) < 2:
             return False
         coord = np.asarray(coord, dtype=float)
-        a, b = outline_segments(path, self._edge_closed)
-        if (
-            self._filled
-            and self._edge_closed
-            and point_in_outline(coord, a, b)
-        ):
+        a, b = outline_segments(path, self._closed)
+        if self._filled and self._closed and point_in_outline(coord, a, b):
             return True
         hw = 0.5 * self.edge_width
         return bool(np.any(point_segment_distance(coord, a, b) <= hw))
@@ -730,7 +727,7 @@ class Shape(ABC):
         if len(path) < 2:
             return None
         best = None
-        plane = self._plane() if self._filled and self._edge_closed else None
+        plane = self._plane() if self._filled and self._closed else None
         if plane is not None:
             point, normal = plane
             dn = direction @ normal
@@ -742,7 +739,7 @@ class Shape(ABC):
                 a, b = outline_segments(path, True)
                 if point_in_outline(hit[keep], a[:, keep], b[:, keep]):
                     best = t
-        a, b = outline_segments(path, self._edge_closed)
+        a, b = outline_segments(path, self._closed)
         d, t = ray_segment_distance(position, direction, a, b)
         on = d <= 0.5 * self.edge_width
         if on.any():
@@ -978,7 +975,7 @@ class Shape(ABC):
         return self.data[:, plane]
 
     def _clean_cache(self) -> None:
-        self.__dict__.pop('_outlines', None)
+        self.__dict__.pop('_derived', None)
         if 'dims_displayed' in self.__dict__:
             del self.__dict__['dims_displayed']
         if 'data_displayed' in self.__dict__:

@@ -72,17 +72,6 @@ def box(y0, x0, y1, x1):
     return np.array([[y0, x0], [y0, x1], [y1, x1], [y1, x0]], float)
 
 
-def square(half=30.0):
-    return np.array(
-        [
-            [50 - half, 50 - half],
-            [50 - half, 50 + half],
-            [50 + half, 50 + half],
-            [50 + half, 50 - half],
-        ]
-    )
-
-
 previous_renderer = get_settings().experimental.shapes_renderer
 get_settings().experimental.shapes_renderer = 'bricks'
 
@@ -105,7 +94,7 @@ oblique = viewer.add_shapes(
 )
 
 # Translucent polygons crossing each other
-sq = in_plane(square())
+sq = in_plane(box(20, 20, 80, 80))
 crossing = viewer.add_shapes(
     [
         sq,

@@ -40,8 +40,8 @@ uniform sampler2D u_coarse;
 uniform float u_coarse_width;
 uniform vec2 u_coarse_inv;
 uniform vec3 u_nc;
-// Slab axis, enabled flag, and anchor-relative limits.
-uniform vec4 u_slab;
+// Whether only a slab (along z) is drawn, and its anchor-relative limits.
+uniform bool u_slab;
 uniform vec2 u_slab_range;
 uniform float u_fade;
 // a stack of planes normal to an axis (if u_stack.w > 0.5): each brick has
@@ -55,7 +55,7 @@ uniform vec4 u_move;
 // A slab meeting at most one plane can composite in list order.
 uniform bool u_one_plane;
 // A slab along the stack axis can binary-search the brick's plane list.
-uniform float u_slab_stack;
+uniform bool u_slab_stack;
 
 const int MAX_K = 16;
 
@@ -110,7 +110,7 @@ float slab_coverage(vec3 ray_point, vec3 plane_point, vec3 normal,
 }
 
 float slab_fade(vec3 ray_point, float slab_mid, float slab_half) {
-    float distance = abs(dot(u_slab.xyz, ray_point) - slab_mid);
+    float distance = abs(ray_point.z - slab_mid);
     return 1.0 - u_fade * clamp(distance / slab_half, 0.0, 1.0);
 }
 
@@ -179,14 +179,13 @@ void main() {
         }
     }
     // Clip to the displayed slab in visual coordinates.
-    bool slab = u_slab.w > 0.5;
     float ts0 = -1e30;
     float ts1 = 1e30;
     float s_mid = 0.5 * (u_slab_range.x + u_slab_range.y);
     float s_half = max(0.5 * (u_slab_range.y - u_slab_range.x), 1e-30);
-    if (slab) {
-        float sa = dot(u_slab.xyz, rd);
-        float s0 = dot(u_slab.xyz, ro);
+    if (u_slab) {
+        float sa = rd.z;
+        float s0 = ro.z;
         if (abs(sa) < 1e-12) {
             if (s0 < u_slab_range.x || s0 > u_slab_range.y) discard;
         } else {
@@ -221,8 +220,8 @@ void main() {
     float px_max = max(px_at(t0), px_at(t1));
     float stroke_reach = max(u_hw_max, 0.5 * px_max) + 0.5 * px_max;
     bool sorted_by_plane = u_stack.w > 1.5 && u_move.w < 0.5 &&
-        ((perpendicular && (!slab || u_slab.xyz == u_stack.xyz))
-            || (!slab && abs(ray_normal) * u_margin > stroke_reach + slack));
+        ((perpendicular && (!u_slab || u_stack.z == 1.0))
+            || (!u_slab && abs(ray_normal) * u_margin > stroke_reach + slack));
     vec3 cblk = vec3(-1.0);
     float coarse_n = 0.0;
     // Walk occupied bricks front to back.
@@ -290,8 +289,8 @@ void main() {
             // (a slab along the stack: only the run of entries of its
             // planes, sorted by plane, found by binary searches)
             float e0 = 0.0;
-            if (u_slab_stack > 0.5 && pass == 1 && entry_count > 0.0) {
-                float zc = dot(u_slab.xyz, pass_center);
+            if (u_slab_stack && pass == 1 && entry_count > 0.0) {
+                float zc = pass_center.z;
                 float eps = 1e-5 * u_b.z;
                 vec2 zr = u_slab_range - zc + vec2(-eps, eps);
                 float l0 = 0.0, h0 = entry_count, l1 = 0.0, h1 = entry_count;
@@ -338,7 +337,7 @@ void main() {
                 float plane_t = abs(dn) > 1e-9 ? dot(N, R - pass_origin) / dn : 1e30;
                 // Fill at the plane hit or its nearest point in the slab.
                 float fill_t = plane_t;
-                if (slab) {
+                if (u_slab) {
                     fill_t = abs(dn) > 1e-6 ? clamp(plane_t, ts0, ts1) : 0.5 * (ts0 + ts1);
                 }
                 bool owns_fill = fill_t >= t_in && fill_t < t_out;
@@ -370,7 +369,7 @@ void main() {
                     if (a <= 0.0) continue;
                     vec3 rgb = a * fetch(sh + 4.0).rgb;
                     float hit_t = fill_t;
-                    if (slab && u_fade > 0.0) {
+                    if (u_slab && u_fade > 0.0) {
                         float f = slab_fade(pass_origin + hit_t * rd, s_mid, s_half);
                         a *= f;
                         rgb *= f;
@@ -393,9 +392,9 @@ void main() {
                 // (the reference point is the origin of the segments)
                 vec2 ref = vec2(0.0);
                 // the plane along the slab axis (strokes are cut to the slab)
-                float sR = dot(u_slab.xyz, R);
-                float aux = dot(u_slab.xyz, UX);
-                float auy = dot(u_slab.xyz, UY);
+                float sR = R.z;
+                float aux = UX.z;
+                float auy = UY.z;
                 float d2p = 1e30;
                 float dray2 = 1e30;
                 float stroke_t = 0.0;
@@ -449,7 +448,7 @@ void main() {
                     if (do_stroke) {
                         float q_lo = 0.0;
                         float q_hi = 1.0;
-                        if (slab) {
+                        if (u_slab) {
                             float da = sR + a.x * aux + a.y * auy;
                             float de = ev.x * aux + ev.y * auy;
                             if (abs(de) > 1e-12) {
@@ -506,7 +505,7 @@ void main() {
                 if (fill_a > 0.0) rgb += (1.0 - edge_a) * fill_a * fetch(sh + 4.0).rgb;
                 // A stack's near-plane strokes share the fill depth and order.
                 float hit_t = fill_a > 0.0 || (stroke_at_plane && u_stack.w > 0.5) ? fill_t : stroke_t;
-                if (slab && u_fade > 0.0) {
+                if (u_slab && u_fade > 0.0) {
                     float f = slab_fade(pass_origin + hit_t * rd, s_mid, s_half);
                     a *= f;
                     rgb *= f;

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import typing
+from functools import partial
 
 import numpy as np
 
-from napari.layers.shapes._shapes_utils import path_plane, triangulate_edge
+from napari.layers.shapes._shapes_utils import (
+    outline_segments,
+    path_plane,
+    triangulate_edge,
+)
 
 if typing.TYPE_CHECKING:
     from napari._vispy.visuals.shapes import ShapesVisual
@@ -16,13 +21,24 @@ if typing.TYPE_CHECKING:
 _SLAB_FADE = 0.75
 
 
+class _SlabWindow(typing.NamedTuple):
+    """What the bricks hold: the shapes within lo..hi along the depth."""
+
+    key: tuple  # (displayed dims, slice of the others)
+    lo: float
+    hi: float
+    at: tuple  # (the slice and view last shown)
+    lines: list[int]  # shapes not in a plane
+    paths: list[np.ndarray]  # their outlines
+
+
 class ShapesBricksLayer:
     """Keep the brick data, slice window and nonplanar strokes in sync."""
 
     def __init__(self, layer: Shapes, node: ShapesVisual) -> None:
         self.layer = layer
         self.node = node
-        self._slab_window = None
+        self._slab_window: _SlabWindow | None = None
 
     def update(self) -> None:
         """Upload outlines and update the slice.
@@ -32,28 +48,14 @@ class ShapesBricksLayer:
         Moving within a cached window then only changes the clipping slab.
         """
         layer = self.layer
-        bricks = self.node.shape_bricks
-        sl = layer._slice_input
         if layer.ndim == 2:
-            self._slab_window = None
-            data_view = layer._data_view
-            indices = [
-                i
-                for i in data_view._z_order
-                if len(data_view._displayed)
-                and data_view._displayed[i]
-                and len(data_view.shapes[i]._edge_path) > 1
-            ]
-            planes = [self._plane_data(None, indices)] if indices else []
-            bricks.set_slab(None, flat_view=sl.ndisplay == 2)
-            bricks.set_planes(planes)
-            self.node.shape_edges.visible = False
+            self._update_2d()
             return
-        view3 = sl.ndisplay == 3
+        view3 = layer._slice_input.ndisplay == 3
         data_view = layer._data_view
         shapes = data_view.shapes
-        order = list(sl.order)
-        dims3 = (order[-3], *order[-2:])
+        order = list(layer._slice_input.order)
+        dims3 = tuple(order[-3:])
         others = order[:-3]
         point, m_left, m_right = layer._data_slice.as_array()
         low, high = point - m_left, point + m_right
@@ -63,70 +65,50 @@ class ShapesBricksLayer:
         d = dims3[0]
         key = (dims3, tuple(low[others]), tuple(high[others]))
         at = (tuple(point), tuple(m_left), tuple(m_right), view3)
+        requested = (-np.inf, np.inf) if view3 else (low[d], high[d])
         win = self._slab_window
-        pad = 0.0 if thin[d] else high[d] - low[d]
-        w_lo, w_hi = (
-            (-np.inf, np.inf) if view3 else (low[d] - pad, high[d] + pad)
+        if (
+            win is not None
+            and win.key == key
+            and win.lo <= requested[0]
+            and requested[1] <= win.hi
+        ):
+            w_lo, w_hi = win.lo, win.hi
+            if at != win.at:
+                self._slab_window = win._replace(at=at)
+                self._set_view(
+                    view3, low[d], high[d], thin[d], win.lines, win.paths
+                )
+                return
+        else:
+            pad = 0.0 if view3 or thin[d] else high[d] - low[d]
+            w_lo, w_hi = requested[0] - pad, requested[1] + pad
+        boxes = np.array([s._bounding_box for s in shapes]).reshape(
+            len(shapes), 2, layer.ndim
         )
-        if win is not None:
-            old_key, old_lo, old_hi, old_at, edges = win
-            requested_lo, requested_hi = (
-                (w_lo, w_hi) if view3 else (low[d], high[d])
-            )
-            if (
-                old_key == key
-                and old_lo <= requested_lo
-                and requested_hi <= old_hi
-            ):
-                w_lo, w_hi = old_lo, old_hi
-                if at != old_at:
-                    self._slab_window = (key, w_lo, w_hi, at, edges)
-                    self._set_view(view3, low[d], high[d], thin[d], *edges)
-                    return
+        in_window = (
+            np.all(boxes[:, 0, others] >= low[others], axis=1)
+            & np.all(boxes[:, 1, others] <= high[others], axis=1)
+            & (boxes[:, 1, d] >= w_lo)
+            & (boxes[:, 0, d] <= w_hi)
+        )
+        z_order = data_view._z_order
         stacks = {}
         paths = {}
         lines = []
-        dims_rev = tuple(int(ax) for ax in dims3[::-1])
-        plane_ck = ('plane', dims3)
-        use_others = bool(others)
-        if use_others:
-            lo_o = low[others]
-            hi_o = high[others]
-        d0, d1, d2 = dims_rev
-        for i in data_view._z_order:
+        dims_rev = dims3[::-1]
+        for i in z_order[in_window[z_order]]:
             shape = shapes[i]
-            box = shape._bounding_box
-            if use_others and not (
-                np.all(box[0, others] >= lo_o)
-                and np.all(box[1, others] <= hi_o)
-            ):
-                continue
-            if box[1, d] < w_lo or box[0, d] > w_hi:
-                continue
             # (x, y, z: the depth; cached, so unchanged shapes are not
             # rebuilt)
             path = shape._outline_in(dims_rev)
-            outlines = shape.__dict__['_outlines']
             if len(path) < 2:
                 continue
             paths[i] = path
-            if plane_ck not in outlines:
-                # Fast axis-aligned plane check from the already-computed bbox
-                b0, b1 = box[0], box[1]
-                f0 = bool(b0[d0] == b1[d0])
-                f1 = bool(b0[d1] == b1[d1])
-                f2 = bool(b0[d2] == b1[d2])
-                nf = f0 + f1 + f2
-                if nf == 1:
-                    a = 2 if f2 else (1 if f1 else 0)
-                    pk = (a, float(b0[dims_rev[a]]))
-                elif nf > 1:
-                    a = 0 if f0 else 1
-                    pk = (a, float(b0[dims_rev[a]]))
-                else:
-                    pk = _plane_key(path)
-                outlines[plane_ck] = pk
-            plane = outlines[plane_ck]
+            plane = shape._cached(
+                ('plane', dims_rev),
+                partial(_outline_plane, path, boxes[i][:, dims_rev]),
+            )
             if plane is None:
                 if shape.edge_width > 0:
                     lines.append(i)
@@ -135,15 +117,32 @@ class ShapesBricksLayer:
                 indices, offsets = stacks.setdefault(orientation, ([], []))
                 indices.append(i)
                 offsets.append(offset)
-        planes = [
-            self._plane_data(key, ks, offsets, paths)
-            for key, (ks, offsets) in stacks.items()
-        ]
-        bricks.set_planes(planes)
+        self.node.shape_bricks.set_planes(
+            [
+                self._plane_data(orientation, indices, offsets, paths)
+                for orientation, (indices, offsets) in stacks.items()
+            ]
+        )
         # (shapes not in a plane: their edges, cut to the slab)
         line_paths = [paths[i] for i in lines]
-        self._slab_window = (key, w_lo, w_hi, at, (lines, line_paths))
+        self._slab_window = _SlabWindow(key, w_lo, w_hi, at, lines, line_paths)
         self._set_view(view3, low[d], high[d], thin[d], lines, line_paths)
+
+    def _update_2d(self) -> None:
+        """Upload the displayed outlines of a 2D layer."""
+        self._slab_window = None
+        data_view = self.layer._data_view
+        indices = [
+            i
+            for i in data_view._z_order
+            if len(data_view._displayed)
+            and data_view._displayed[i]
+            and len(data_view.shapes[i]._edge_path) > 1
+        ]
+        bricks = self.node.shape_bricks
+        bricks.set_slab(None, flat_view=self.layer._slice_input.ndisplay == 2)
+        bricks.set_planes([self._plane_data(None, indices)] if indices else [])
+        self.node.shape_edges.visible = False
 
     def _set_view(self, view3, low, high, thin, lines, paths):
         """Bricks, nD shapes: in 3D, all; in 2D, the slab (low, high along
@@ -152,18 +151,28 @@ class ShapesBricksLayer:
         shapes = self.layer._data_view.shapes
         if view3:
             self.node.shape_bricks.set_slab(None, flat_view=False)
+            dims3 = tuple(self.layer._slice_input.order[-3:])
             self._set_edge_meshes(
-                (path, i, shapes[i]._edge_closed, None)
+                (
+                    path,
+                    i,
+                    # (slow for 3D paths: cached until the shape changes)
+                    shapes[i]._cached(
+                        ('edge_mesh', dims3),
+                        partial(
+                            triangulate_edge, path, closed=shapes[i]._closed
+                        ),
+                    ),
+                    None,
+                )
                 for path, i in zip(paths, lines, strict=True)
             )
             return
         fade = 0.0 if thin else _SLAB_FADE
-        self.node.shape_bricks.set_slab(
-            (0.0, 0.0, 1.0), low, high, fade=fade, flat_view=True
-        )
+        self.node.shape_bricks.set_slab((low, high), fade=fade, flat_view=True)
         owner, xyz, connect = _clip_to_slab(
             paths,
-            [shapes[i]._edge_closed for i in lines],
+            [shapes[i]._closed for i in lines],
             [shapes[i].edge_width for i in lines],
             low,
             high,
@@ -176,7 +185,7 @@ class ShapesBricksLayer:
             (
                 xyz[start:end, :2],
                 lines[owner[start]],
-                False,
+                triangulate_edge(xyz[start:end, :2], closed=False),
                 None if thin else alpha[start:end],
             )
             for start, end in zip(np.r_[0, ends][:-1], ends, strict=True)
@@ -224,7 +233,7 @@ class ShapesBricksLayer:
         fill[[not s._filled for s in shapes]] = 0
         data = {
             'paths': paths,
-            'closed': np.array([s._edge_closed for s in shapes], dtype=bool),
+            'closed': np.array([s._closed for s in shapes], dtype=bool),
             'fill_color': fill,
             'edge_color': data_view.edge_color[indices],
             'edge_width': np.array([s.edge_width for s in shapes]),
@@ -235,12 +244,12 @@ class ShapesBricksLayer:
         return matrix, data
 
     def _set_edge_meshes(self, paths) -> None:
-        """Draw nonplanar outlines or the 2D pieces cut from them."""
+        """Draw nonplanar outlines or the 2D pieces cut from them: (path,
+        shape index, triangulated edge, opacity along the path or None)."""
         data_view = self.layer._data_view
         vertices, faces, colors = [], [], []
         offset = 0
-        for path, index, closed, alpha in paths:
-            centers, offsets, triangles = triangulate_edge(path, closed=closed)
+        for path, index, (centers, offsets, triangles), alpha in paths:
             if not len(triangles):
                 continue
             width = data_view.shapes[index].edge_width
@@ -307,17 +316,11 @@ def _clip_to_slab(paths, closed, widths, lo, hi):
     edge-on) are stretched to it, so that they show as dots."""
     if not paths:
         return np.zeros(0, int), np.zeros((0, 3)), np.zeros(0, bool)
-    paths = [
-        np.concatenate([p, p[:1]]) if c and len(p) > 2 else p
-        for p, c in zip(paths, closed, strict=True)
+    segments = [
+        outline_segments(p, c) for p, c in zip(paths, closed, strict=True)
     ]
-    lengths = np.array([len(p) - 1 for p in paths])
-    seg = np.repeat(np.arange(len(paths)), lengths)
-    pts = np.concatenate(paths).astype(float)
-    # (the segments: from each point to the next, but not across paths)
-    last = np.cumsum(lengths + 1) - 1
-    first = np.delete(np.arange(len(pts) - 1), last[:-1])
-    a, b = pts[first], pts[first + 1]
+    seg = np.repeat(np.arange(len(paths)), [len(a) for a, _ in segments])
+    a, b = (np.concatenate(p) for p in zip(*segments, strict=True))
     dz = b[:, 2] - a[:, 2]
     flat = dz == 0
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -373,12 +376,21 @@ def _clip_to_slab(paths, closed, widths, lo, hi):
     return owner, out, connect
 
 
+def _outline_plane(path, box):
+    """_plane_key of an outline, from its bounding box (lo, hi) if flat."""
+    flat = np.flatnonzero(box[0] == box[1])
+    if len(flat):
+        a = int(flat[0])
+        return (a, float(box[0, a]))
+    return _plane_key(path)
+
+
 def _plane_key(path):
     """Return an outline's plane as (orientation, offset), if planar."""
     path = np.asarray(path, dtype=float)
     flat = np.flatnonzero(np.ptp(path, axis=0) == 0)
-    if len(flat) == 1 or (len(flat) > 1 and len(path) > 1):
-        a = int(flat[-1] if len(flat) == 1 else flat[0])
+    if len(flat):
+        a = int(flat[0])
         return (a, float(path[0, a]))
     plane = path_plane(path)
     if plane is None:

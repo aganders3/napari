@@ -610,17 +610,10 @@ class ShapeList:
 
         self._ndisplay = ndisplay
         self._mesh.ndisplay = self.ndisplay
-        shapes = self.shapes
-        face_color = self._face_color
-        edge_color = self._edge_color
-
         with self.batched_updates():
-            for shape in shapes:
+            for shape in self.shapes:
                 shape.ndisplay = self.ndisplay
-            self.remove_all()
-            self._add_multiple_shapes(
-                shapes, face_colors=face_color, edge_colors=edge_color
-            )
+            self._readd_all()
 
     @property
     def slice_keys(
@@ -632,16 +625,20 @@ class ShapeList:
     def _remesh(self) -> None:
         """Recompute the outlines and meshes of all shapes, e.g. after the
         renderer changed (only the mesh renderer triangulates them)."""
+        with self.batched_updates():
+            for shape in self.shapes:
+                shape._update_displayed_data()
+            self._readd_all()
+
+    def _readd_all(self) -> None:
+        """Rebuild the arrays of all shapes, after their meshes changed."""
         shapes = self.shapes
         face_color = self._face_color
         edge_color = self._edge_color
-        with self.batched_updates():
-            for shape in shapes:
-                shape._update_displayed_data()
-            self.remove_all()
-            self._add_multiple_shapes(
-                shapes, face_colors=face_color, edge_colors=edge_color
-            )
+        self.remove_all()
+        self._add_multiple_shapes(
+            shapes, face_colors=face_color, edge_colors=edge_color
+        )
 
     @property
     def shape_types(self) -> list[str]:
@@ -716,27 +713,6 @@ class ShapeList:
             self._clear_cache()
             self._update_displayed()
 
-    def _update_displayed_triangles_to_shape_index(
-        self, displayed_indices: IndexArray
-    ) -> None:
-        """Update the displayed triangles to shape index mapping."""
-        if (
-            self._mesh.displayed_triangles_to_shape_index.shape[0]
-            != self._mesh.displayed_triangles.shape[0]
-        ):
-            self._mesh.displayed_triangles_to_shape_index = np.full(
-                self._mesh.displayed_triangles.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._mesh.triangles_index[i]
-            end = self._mesh.triangles_index[i + 1]
-            elem_num = end - begin
-            self._mesh.displayed_triangles_to_shape_index[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
-
     def _update_displayed_vertices_to_shape_num(
         self, displayed_indices: IndexArray
     ) -> None:
@@ -800,8 +776,6 @@ class ShapeList:
         self._mesh.displayed_triangles = self._mesh.triangles[
             z_order[triangle_ranges]
         ]
-
-        self._update_displayed_triangles_to_shape_index(disp_indices)
 
         self._mesh.displayed_triangles_colors = self._mesh.triangles_colors[
             z_order[triangle_ranges]
@@ -1747,15 +1721,11 @@ class ShapeList:
         """
         if not isinstance(indices, Sequence):
             indices = [int(indices)]  # pyrefly: ignore [bad-argument-type]
-        return self.outlines(indices)
-
-    def outlines(self, indices: Sequence[int]) -> list[np.ndarray]:
-        """Outlines of the shapes listed in indices (see `outline`)."""
         paths = []
         for i in indices:
             shape = self.shapes[i]
             path = shape._edge_path
-            if shape._edge_closed and len(path) > 2:
+            if shape._closed and len(path) > 2:
                 path = np.concatenate([path, path[:1]])
             paths.append(path)
         return paths
@@ -1830,11 +1800,11 @@ class ShapeList:
             return False
         if np.any(np.all((path >= lo) & (path <= hi), axis=1)):
             return True
-        a, b = outline_segments(path, shape._edge_closed)
+        a, b = outline_segments(path, shape._closed)
         if len(a) and segments_cross_box(a, b, lo, hi):
             return True
         # the box is inside the face
-        closed = shape._edge_closed and len(path) > 2
+        closed = shape._closed and len(path) > 2
         return bool(shape._filled and closed and shape._hit((lo + hi) / 2))
 
     @cached_property

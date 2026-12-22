@@ -247,8 +247,7 @@ def test_2d_view_cuts_shapes_near_the_slice(point, margin, slab, n_shapes):
     # (the square at z = 50: near enough the slab, or not; the other one
     # crosses it)
     assert bricks.n_shapes == n_shapes
-    axis, lo, hi, fade = bricks._slab
-    np.testing.assert_allclose(axis, [0, 0, 1])
+    lo, hi, fade = bricks._slab
     assert (lo, hi) == slab
     assert (fade > 0) == (margin > 0)
 
@@ -274,7 +273,7 @@ def test_2d_view_moves_a_thick_slab_within_its_window():
         dims.point = (z, 0, 0)
         layer._slice_dims(dims)
         assert not calls
-        assert bricks._slab[1:3] == (z - 2, z + 2)
+        assert bricks._slab[:2] == (z - 2, z + 2)
     dims.point = (53, 0, 0)
     layer._slice_dims(dims)
     assert len(calls) == 1
@@ -387,7 +386,8 @@ def test_segments_are_sorted_by_distance_from_the_reference_point():
     out = sb.build_bricks(sh, grid)
     first, cnt = out['ent'][3], out['ent'][4]
     assert (cnt > 1).sum() > 10
-    dist = sb._seg_dist0(out['segs'])
+    segs = out['segs'].astype(np.float64)
+    dist = sb.point_segment_distance(np.zeros(2), segs[:, :2], segs[:, 2:])
     for f, c in zip(first, cnt, strict=True):
         assert np.all(np.diff(dist[f : f + c]) >= 0)
 

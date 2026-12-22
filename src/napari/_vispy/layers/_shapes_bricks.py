@@ -88,7 +88,7 @@ class ShapesBricksLayer:
             # (a thick slice: within one thickness around it)
             pad = 0.0 if view3 or thin[d] else high[d] - low[d]
             w_lo, w_hi = requested[0] - pad, requested[1] + pad
-        boxes = np.array([s._bounding_box for s in shapes]).reshape(
+        boxes = np.array([s._data_range for s in shapes]).reshape(
             len(shapes), 2, layer.ndim
         )
         in_window = (

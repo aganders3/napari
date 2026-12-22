@@ -839,6 +839,33 @@ def test_clipping_planes_cut_shapes(make_napari_viewer, renderer):
     assert drawn() == [red, red]
 
 
+@pytest.mark.parametrize('shape_type', ['rectangle', 'ellipse'])
+@pytest.mark.parametrize(
+    ('renderer', 'slices'), [('bricks', [2, 3]), ('mesh', [2])]
+)
+def test_shapes_halfway_between_slices(renderer, slices, shape_type):
+    """With bricks, they are drawn, and can be selected, in both."""
+    get_settings().experimental.shapes_renderer = renderer
+    layer = Shapes(
+        [np.insert(_SQUARE.astype(float), 0, 2.5, axis=1)],
+        shape_type=shape_type,
+    )
+    vispy_layer = VispyShapesLayer(layer, font_info=FontInfo())
+    dims = Dims(ndim=3, ndisplay=2, range=((0, 10, 1),) * 3)
+    drawn, picked, in_view = [], [], []
+    for z in range(1, 5):
+        dims.point = (z, 0, 0)
+        layer._slice_dims(dims)
+        node = vispy_layer.node
+        if node.shape_faces.visible or node.shape_bricks.n_shapes:
+            drawn.append(z)
+        if layer.get_value((z, 5, 5), world=True)[0] == 0:
+            picked.append(z)
+        if 0 in layer._view_indices:
+            in_view.append(z)
+    assert drawn == picked == in_view == slices
+
+
 def test_ellipses_between_slices_keep_their_plane():
     """(their bounding box is rounded: it does not tell the plane)"""
     get_settings().experimental.shapes_renderer = 'bricks'

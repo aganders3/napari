@@ -87,6 +87,13 @@ class Ellipse(Shape):
         )
         self._update_displayed_data()
 
+    @property
+    def _data_range(self) -> np.ndarray:
+        # (the bounding box is rounded)
+        return self._cached(
+            'range', lambda: np.array([self.data.min(0), self.data.max(0)])
+        )
+
     def _vertices_for_mask(self, plane) -> np.ndarray:
         return triangulate_ellipse(self.data[:, plane])[0]
 

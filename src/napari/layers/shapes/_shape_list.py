@@ -11,6 +11,7 @@ import numpy.typing as npt
 from napari.layers.shapes._mesh import Mesh
 from napari.layers.shapes._shapes_constants import ShapeType, shape_classes
 from napari.layers.shapes._shapes_models import Line, Path, Shape
+from napari.layers.shapes._shapes_models.shape import _meshes_enabled
 from napari.layers.shapes._shapes_utils import (
     outline_segments,
     segments_cross_box,
@@ -734,6 +735,24 @@ class ShapeList:
             ] = i
             shift_idx += elem_num
 
+    def _slice_match(self):
+        """The (lower, upper) ends of the shapes along the dims not
+        displayed, and whether each end is in the current slice.
+
+        The mesh renderer draws a shape in the slice its ends round to. The
+        bricks renderer draws it wherever it is: halfway, in both slices.
+        """
+        slice_key = np.asarray(self.slice_key)
+        if _meshes_enabled():
+            keys = self.slice_keys
+            near = np.abs(keys - slice_key) < 0.5
+        else:
+            keys = np.array(
+                [s._data_range[:, s.dims_not_displayed] for s in self.shapes]
+            )
+            near = np.abs(keys - slice_key) <= 0.5
+        return keys[:, 0], keys[:, 1], (near[:, 0], near[:, 1])
+
     def _update_displayed(self) -> None:
         """Update the displayed data based on the slice key.
 
@@ -747,16 +766,11 @@ class ShapeList:
             self.__update_displayed_called += 1
             return
 
-        # The list slice key is repeated to check against both the min and
-        # max values stored in the shapes slice key.
-        slice_key = np.array([self.slice_key, self.slice_key])
-
-        # Slice key must exactly match mins and maxs of shape as then the
-        # shape is entirely contained within the current slice.
+        # Both the mins and maxs of a shape must match the slice key, as then
+        # the shape is entirely contained within the current slice.
         if len(self.shapes) > 0:
-            self._displayed = np.all(
-                np.abs(self.slice_keys - slice_key) < 0.5, axis=(1, 2)
-            )
+            _, _, (near_lower, near_upper) = self._slice_match()
+            self._displayed = np.all(near_lower & near_upper, axis=1)
         else:
             self._displayed = np.array([])
         disp_indices: IndexArray = np.nonzero(self._displayed)[0]
@@ -1812,18 +1826,17 @@ class ShapeList:
         slice_key = np.asarray(self.slice_key)
         if not len(slice_key) or not self.shapes:
             return list(enumerate(self.shapes))
-        # This key is a real-valued data coordinate while a shape's is whole
-        # slices, so match `_update_displayed`'s half-slice tolerance where the
-        # shape does not span, and keep exact containment where it does.
-        lower, upper = self.slice_keys[:, 0], self.slice_keys[:, 1]
-        visible = np.all(
-            np.where(
-                lower == upper,
-                np.abs(slice_key - lower) < 0.5,
-                (lower <= slice_key) & (slice_key <= upper),
-            ),
-            axis=1,
-        )
+        # This key is a real-valued data coordinate while a shape's (with
+        # meshes) is whole slices, so match `_update_displayed`'s half-slice
+        # tolerance where the shape does not span, and keep exact containment
+        # where it does.
+        lower, upper, (near_lower, near_upper) = self._slice_match()
+        spans = (lower <= slice_key) & (slice_key <= upper)
+        if _meshes_enabled():
+            visible = np.where(lower == upper, near_lower, spans)
+        else:
+            visible = spans | near_lower | near_upper
+        visible = np.all(visible, axis=1)
         return [(i, s) for i, s in enumerate(self.shapes) if visible[i]]
 
     @cached_property

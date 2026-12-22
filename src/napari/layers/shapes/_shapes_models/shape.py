@@ -268,6 +268,11 @@ class Shape(ABC):
         ]
 
     @property
+    def _data_range(self) -> np.ndarray:
+        """(2, D) array: the exact range of the data along each dim."""
+        return self._bounding_box
+
+    @property
     def dims_not_displayed(self):
         """tuple: Dimensions that are not displayed."""
         return self.dims_order[: -self.ndisplay]

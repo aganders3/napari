@@ -469,12 +469,16 @@ def build_bricks(shapes, grid, rect=None):
     first_of_key = np.diff(keys, prepend=-1) != 0
     keys, pos, cnt = keys[first_of_key], pos[first_of_key], cnt[first_of_key]
     ent_brick, ent_local = keys // n_s, keys % n_s
-    # the reference point: the brick center projected onto the plane
+    # the reference point: the brick center projected onto the plane, moved
+    # slightly, as edges often go exactly through the centers of bricks (and
+    # rounding would then tell which side the point is on)
     cen_e = g0 + (_brick_ijk(ent_brick, n) + 0.5) * b
     rel = cen_e - o[ent_local]
     ref = np.column_stack(
         [(rel * ux[ent_local]).sum(1), (rel * uy[ent_local]).sum(1)]
     )
+    nudge = float(b.min()) * np.array([0.0137, 0.0059])
+    ref += nudge
     fe = np.flatnonzero(kind > 0)
     inside = _inside(
         ref, ent_local, verts[fe], verts[nxt[fe]], sid[fe], closed
@@ -487,6 +491,7 @@ def build_bricks(shapes, grid, rect=None):
     rel = rel[keep]
     nk = nrm[ent_local]
     ref3 = -(rel * nk).sum(1)[:, None] * nk
+    ref3 += nudge[0] * ux[ent_local] + nudge[1] * uy[ent_local]
     seg_ent, step = _runs(cnt)
     first_seg = np.cumsum(cnt) - cnt
     src = pe[pos[seg_ent] + step]
@@ -1262,7 +1267,12 @@ class ShapesBricksVisual(Visual):
         p['u_slab'] = self._slab is not None
         if self._slab is not None:
             s_lo, s_hi, fade = self._slab
-            p['u_slab_range'] = (s_lo - anchor[2], s_hi - anchor[2])
+            # (widened for rounding: shapes at its ends are in the slice)
+            pad = 1e-5 * grid['b'][2]
+            p['u_slab_range'] = (
+                s_lo - pad - anchor[2],
+                s_hi + pad - anchor[2],
+            )
             p['u_fade'] = fade
         # back faces (one per pixel, the eye inside too)
         c = 0.5 * (lo + hi)

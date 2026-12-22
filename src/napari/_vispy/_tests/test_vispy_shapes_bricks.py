@@ -866,6 +866,76 @@ def test_shapes_halfway_between_slices(renderer, slices, shape_type):
     assert drawn == picked == in_view == slices
 
 
+@skip_on_win_ci
+@skip_local_popups
+def test_shapes_at_the_ends_of_the_slice_are_drawn(make_napari_viewer):
+    """(the plane of the shape is exactly at an end of the clipped ray)"""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    viewer.window._qt_viewer.canvas.size = (200, 200)
+    layer = viewer.add_shapes(
+        [np.insert(_SQUARE.astype(float), 0, z, axis=1) for z in (0, 10)],
+        shape_type='polygon',
+        face_color='red',
+        edge_color='blue',
+        edge_width=2,
+        opacity=1,
+    )
+    # (3.5: the ends of the slice are rounded, relative to the view)
+    for z in (0.5, 2.5, 3.5, 28.5):
+        layer.data = [np.insert(_SQUARE.astype(float), 0, z, axis=1)]
+        viewer.dims.range = ((0, 30, 1), (0, 10, 1), (0, 10, 1))
+        for point in (z - 0.5, z + 0.5):
+            viewer.dims.set_point(0, point)
+            assert viewer.dims.point[0] == point
+            viewer.camera.center = (0, 5, 5)
+            viewer.camera.zoom = 10
+            image = viewer.screenshot(canvas_only=True, flash=False)
+            h, w = image.shape[:2]
+            assert tuple(image[h // 2, w // 2, :3]) == (255, 0, 0)
+            assert image[..., 2].max() == 255
+
+
+@skip_on_win_ci
+@skip_local_popups
+@pytest.mark.parametrize(
+    'corners',
+    [
+        [[10, 50], [50, 90], [90, 50], [50, 10]],
+        [[15, 15], [85, 85], [85, 15], [15, 85]],
+    ],
+    ids=['diamond', 'crossing'],
+)
+def test_edges_through_brick_centers(make_napari_viewer, corners):
+    """The fill is right in bricks whose center is exactly on an edge."""
+    from matplotlib.path import Path
+    from scipy.ndimage import binary_dilation
+
+    get_settings().experimental.shapes_renderer = 'bricks'
+    viewer = make_napari_viewer(show=True)
+    viewer.window._qt_viewer.canvas.size = (200, 200)
+    corners = np.array(corners, dtype=float)
+    layer = viewer.add_shapes(
+        [corners], shape_type='polygon', face_color='white', edge_width=0
+    )
+    layer.opacity = 1
+    viewer.camera.center = (50, 50)
+    viewer.camera.zoom = 2
+    drawn = viewer.screenshot(canvas_only=True, flash=False)[..., 0] > 127
+    node = viewer.window._qt_viewer.canvas.layer_to_visual[layer].node
+    to_visual = node.transforms.get_transform('framebuffer', 'visual')
+    h, w = drawn.shape
+    rows, cols = np.mgrid[0:h, 0:w]
+    fb = np.stack([cols + 0.5, h - (rows + 0.5), 0 * rows, 1 + 0 * rows], -1)
+    xy = to_visual.map(fb.reshape(-1, 4).astype(float))
+    xy = xy[:, :2] / xy[:, 3:4]
+    outline = np.vstack([corners, corners[:1]])[:, ::-1]
+    truth = Path(outline).contains_points(xy).reshape(h, w)
+    # (1 pixel around the edge is anti-aliased)
+    edge = binary_dilation(truth) & binary_dilation(~truth)
+    np.testing.assert_array_equal(drawn[~edge], truth[~edge])
+
+
 def test_ellipses_between_slices_keep_their_plane():
     """(their bounding box is rounded: it does not tell the plane)"""
     get_settings().experimental.shapes_renderer = 'bricks'

@@ -45,9 +45,7 @@ class ShapesBricksLayer:
                 and data_view._displayed[i]
                 and len(data_view.shapes[i]._edge_path) > 1
             ]
-            planes = (
-                [(None, *self._plane_data(None, indices))] if indices else []
-            )
+            planes = [self._plane_data(None, indices)] if indices else []
             bricks.set_slab(None, flat_view=sl.ndisplay == 2)
             bricks.set_planes(planes)
             self._set_edge_data([])
@@ -139,7 +137,7 @@ class ShapesBricksLayer:
                 indices.append(i)
                 offsets.append(offset)
         planes = [
-            (key, *self._plane_data(key, ks, offsets, paths))
+            self._plane_data(key, ks, offsets, paths)
             for key, (ks, offsets) in stacks.items()
         ]
         bricks.set_planes(planes)
@@ -232,9 +230,7 @@ class ShapesBricksLayer:
         connect (to the next point)); default: the displayed outlines,
         opaque)."""
         data_view = self.layer._data_view
-        shapes = data_view.shapes
         if cut is None:
-            indices = [i for i in indices if shapes[i].edge_width > 0]
             if indices:
                 paths = data_view.outlines(indices)
                 lengths = [len(path) for path in paths]

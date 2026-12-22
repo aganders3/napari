@@ -89,8 +89,8 @@ def test_incremental_edits_match_a_full_build(tilt):
 
         half = n // 2
         return [
-            ('a', np.eye(4), data(range(half))),
-            ('b', oblique, data(range(half, n))),
+            (np.eye(4), data(range(half))),
+            (oblique, data(range(half, n))),
         ]
 
     v = sb.ShapesBricksVisual()
@@ -123,7 +123,6 @@ def test_vertex_edits_of_a_big_shape_rebuild_only_around_them():
         k = len(paths)
         return [
             (
-                'a',
                 np.eye(4),
                 {
                     'paths': list(paths),
@@ -172,7 +171,6 @@ def test_dragged_shapes_are_drawn_offset_until_they_settle():
         k = len(paths)
         return [
             (
-                None,
                 np.eye(4),
                 {
                     'paths': list(paths),
@@ -398,7 +396,7 @@ def test_segments_are_sorted_by_distance_from_the_reference_point():
         'paths': paths,
     }
     v3 = np.c_[np.concatenate(paths), np.zeros(30 * n)]
-    grid = sb.make_grid(v3, sh['hw'], stack=(2, np.zeros(n)), n_edges=len(v3))
+    grid = sb.make_grid(v3, sh['hw'], stack=(2, np.zeros(n)))
     out = sb.build_bricks(sh, grid)
     first, cnt = out['ent'][3], out['ent'][4]
     assert (cnt > 1).sum() > 10
@@ -436,13 +434,12 @@ def test_edge_bricks_finds_every_brick_an_edge_meets():
 
 
 def test_bricks_are_built_once_when_sized_down(monkeypatch):
-    """(the brick size is chosen from a sample of the shapes)"""
+    """The texel estimate avoids trial builds on oversized grids."""
     rng = np.random.default_rng(5)
     n = 2000
     paths = list(rng.uniform(0, 100, (n, 6, 2)))
     planes = [
         (
-            0,
             np.eye(4),
             {
                 'paths': paths,
@@ -508,7 +505,7 @@ def test_bricks_built_in_threads_match_one_build(monkeypatch):
         monkeypatch.setattr(sb, '_PER_THREAD', per_thread)
         monkeypatch.setattr(sb, '_THREADS', 4)
         v = sb.ShapesBricksVisual()
-        v.set_planes([(0, np.eye(4), shapes)])
+        v.set_planes([(np.eye(4), shapes)])
         built.append(_ordered_lists(v))
     assert built[0] == built[1]
 
@@ -586,7 +583,7 @@ def test_stack_edit_can_invalidate_exact_alignment():
     }
     visual = sb.ShapesBricksVisual()
     plane = np.eye(4)
-    visual.set_planes([(0, plane, data)])
+    visual.set_planes([(plane, data)])
     assert visual._grid['exact_stack']
 
     # Slight tilts still use the stack grid, but cannot use its exact
@@ -596,7 +593,7 @@ def test_stack_edit_can_invalidate_exact_alignment():
         [np.cos(angle), -np.sin(angle)],
         [np.sin(angle), np.cos(angle)],
     ]
-    visual.set_planes([(0, plane, data)])
+    visual.set_planes([(plane, data)])
     assert visual._grid['stack'] == 2
     assert not visual._grid['exact_stack']
 

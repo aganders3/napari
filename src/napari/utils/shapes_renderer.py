@@ -20,9 +20,6 @@ class ShapesRenderer(StrEnum):
     zoomed in and for shapes in any planes (crossing or not), and in 2D
     views of nD shapes, all of them are cut to the slice."""
 
-    def __str__(self) -> str:
-        return str(self.value)
-
     @classmethod
     def _missing_(cls, value: object) -> 'ShapesRenderer':
         if isinstance(value, str) and value.lower() in cls.__members__:

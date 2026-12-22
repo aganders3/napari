@@ -20,10 +20,10 @@ FRAGMENT_SHADER = (
     f'#define SHAPE_TEXELS {float(SHAPE_TEXELS)}\n'
     r"""
 uniform sampler2D u_data;
-uniform vec2 u_tex_shape;
+uniform float u_tex_width;
 uniform vec2 u_tex_inv;
 uniform sampler2D u_bricks;
-uniform vec2 u_bricks_shape;
+uniform float u_bricks_width;
 uniform vec2 u_bricks_inv;
 // the anchor (the origin of rays and positions here): in brick u_ca (exact),
 // at u_fa in it
@@ -41,7 +41,7 @@ uniform float u_affine_px; // constant pixel size for affine views
 uniform float u_margin;  // of the lists, beyond the half widths
 // coarse level: entries in each block of 4x4x4 bricks (empty: skipped)
 uniform sampler2D u_coarse;
-uniform vec2 u_coarse_shape;
+uniform float u_coarse_width;
 uniform vec2 u_coarse_inv;
 uniform vec3 u_nc;
 // a slab (if u_slab.w > 0.5): its axis (unit), its range along it (from the
@@ -59,9 +59,8 @@ uniform float u_flat_depth;
 // drawn translated by u_move.xyz, from the bricks they were built in (a
 // grid one brick deep, seen along it: one brick per pixel)
 uniform vec4 u_move;
-// > 0.5: the shapes of a brick of one plane (> 1.5: of any brick, a slab
-// meeting one plane of the stack), top first, composited as they come
-uniform float u_ordered;
+// A slab meeting at most one plane can composite in list order.
+uniform bool u_one_plane;
 // > 0.5: the slab is along the stack axis (only the entries of its planes:
 // sorted by plane, the .w of their first texel, then found by a search)
 uniform float u_slab_stack;
@@ -77,20 +76,20 @@ const int MAX_K = 16;
 // relative index of the entry mirrored within its coplanar group)
 vec4 fetch(float i) {
     float row = floor(i * u_tex_inv.x);
-    float col = i - row * u_tex_shape.x;
+    float col = i - row * u_tex_width;
     return texture2D(u_data, (vec2(col, row) + 0.5) * u_tex_inv);
 }
 
 // the bricks and the blocks: one texel each, in rows (linear index)
 vec4 fetch_brick(float i) {
     float row = floor(i * u_bricks_inv.x);
-    float col = i - row * u_bricks_shape.x;
+    float col = i - row * u_bricks_width;
     return texture2D(u_bricks, (vec2(col, row) + 0.5) * u_bricks_inv);
 }
 
 float fetch_block(float i) {
     float row = floor(i * u_coarse_inv.x);
-    float col = i - row * u_coarse_shape.x;
+    float col = i - row * u_coarse_width;
     return texture2D(u_coarse, (vec2(col, row) + 0.5) * u_coarse_inv).x;
 }
 
@@ -271,7 +270,7 @@ void main() {
         // pass 0: the shapes being dragged, from the brick under the pixel
         // less their offset; pass 1: the others, from this brick
         bool ordered = u_move.w < 0.5 && u_stack.w > 0.5
-            && (sorted_by_plane || u_ordered > 1.5 || (u_ordered > 0.5 && bk.z == bk.w));
+            && (sorted_by_plane || u_one_plane || bk.z == bk.w);
         bool opaque = false;
         for (int pass = 0; pass < 2; pass++) {
             vec4 pbk = bk;
@@ -310,7 +309,7 @@ void main() {
                 pcnt = max(l1 - l0, 0.0);
             }
             bool reverse_planes = sorted_by_plane && ray_normal < 0.0
-                && u_ordered < 1.5 && bk.z != bk.w;
+                && !u_one_plane && bk.z != bk.w;
             for (int e = 0; e < 65536; e++) {
                 if (float(e) >= pcnt || opaque) break;
                 float slot = reverse_planes ? pcnt - 1.0 - float(e) : float(e);
@@ -329,10 +328,9 @@ void main() {
                 vec4 s0 = fetch(sh + 1.0);
                 if ((pass == 0) != (s0.x > 0.5)) continue;
                 vec4 s1 = fetch(sh + 2.0);
-                vec4 s2 = fetch(sh + 3.0);
+                vec3 UY = fetch(sh + 3.0).xyz;
                 vec3 R = pbc + fetch(ei + 1.0).xyz;
                 vec3 UX = s1.xyz;
-                vec3 UY = s2.xyz;
                 vec3 N = u_stack.w > 0.5 ? u_stack.xyz : cross(UX, UY);
                 float hw0 = s0.w;
                 float dn = dot(N, rd);
@@ -437,7 +435,7 @@ void main() {
                 rq += 1e-5 * length(u_b);
                 float rq2 = rq * rq;
                 float srow = floor(seg0 * u_tex_inv.x);
-                float scol = seg0 - srow * u_tex_shape.x;
+                float scol = seg0 - srow * u_tex_width;
                 vec2 suv = (vec2(scol, srow) + 0.5) * u_tex_inv;
                 for (int k = 0; k < 1048576; k++) {
                     if (float(k) >= n_seg) break;

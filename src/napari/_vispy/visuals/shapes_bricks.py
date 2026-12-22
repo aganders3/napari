@@ -254,10 +254,8 @@ def _seg_dist0(segs):
 def make_grid(
     v3,
     hw,
-    margin_frac=0.125,
-    n_long=_BRICKS,
+    *,
     stack=None,
-    n_edges=0,
     coarsen=1.0,
 ):
     """Bricks (size b (x, y, z), from g0, n along x, y, z) around points v3,
@@ -272,10 +270,10 @@ def make_grid(
     lo3, hi3 = v3.min(0), v3.max(0)
     size = float((hi3 - lo3).max()) or 1.0
     pad = _PAD * size
-    b0 = size / n_long
+    b0 = size / _BRICKS
     b = np.full(3, b0 * (1.0 if stack is not None else coarsen))
     # (at least the widest stroke: see the ownership of strokes in the fragment shader)
-    margin = max(margin_frac * b0, 2.0 * float(np.max(hw, initial=0.0)))
+    margin = max(0.125 * b0, 2.0 * float(np.max(hw, initial=0.0)))
     rmax = float(np.max(hw, initial=0.0)) + margin
     g0 = lo3 - pad - rmax - 1e-6 * size
     flat = None
@@ -292,7 +290,7 @@ def make_grid(
             g0[k] = u[0] - 0.5 * s - m * b[k]
         o2 = [i for i in range(3) if i != k]
         area = float(np.prod(np.maximum(hi3[o2] - lo3[o2], 1e-3 * size)))
-        per_plane = max(n_edges / len(u), 1.0)
+        per_plane = max(len(v3) / len(u), 1.0)
         b[o2] = coarsen * float(
             np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 16, b0)
         )
@@ -546,7 +544,7 @@ def _gather(planes):
     """Per-shape arrays of all the stacks (in order), and their sources."""
     cols = {k: [] for k in ('o', 'ux', 'uy', 'closed', 'hw', 'fill', 'edge')}
     paths, sources = [], []
-    for _key, matrix, data in planes:
+    for matrix, data in planes:
         m = np.asarray(matrix, np.float64)
         ps = data['paths']
         k = len(ps)
@@ -704,17 +702,17 @@ def _near(sh, grid, lo, hi):
     )
 
 
-def _build_all(sh, grid, ks):
-    """build_bricks of shapes ks in all the grid: [(lists, rect)], in slabs
+def _build_all(sh, grid):
+    """Build all shapes in the grid: [(lists, rect)], in slabs
     of the grid (along its longest axis) built in threads (numpy releases
     the GIL in most of the work), if there are many points."""
     n = grid['n']
     ax = int(np.argmax(n))
-    n_v = sum(len(sh['paths'][k]) for k in ks)
+    n_v = sum(map(len, sh['paths']))
     k = min(_THREADS, int(n[ax]), max(n_v // _PER_THREAD, 1))
     if k == 1:
         rect = (np.zeros(3, np.int64), n - 1)
-        return [(build_bricks(_subset(sh, ks), grid), rect)]
+        return [(build_bricks(sh, grid), rect)]
     cuts = np.linspace(0, n[ax], k + 1).astype(np.int64)
     rects = []
     for i in range(k):
@@ -723,7 +721,7 @@ def _build_all(sh, grid, ks):
         rects.append((lo, hi))
 
     def build(rect):
-        near = np.intersect1d(ks, _near(sh, grid, *rect))
+        near = _near(sh, grid, *rect)
         return build_bricks(_subset(sh, near), grid, rect), rect
 
     with ThreadPoolExecutor(k) as pool:
@@ -735,13 +733,10 @@ class ShapesBricksVisual(Visual):
 
     def __init__(self) -> None:
         super().__init__(vcode=VERTEX_SHADER, fcode=FRAGMENT_SHADER)
-        self._corner_vbo = gloo.VertexBuffer(_box_template())
         self._draw_mode = 'triangles'
         p = self.shared_program
-        p['a_corner'] = self._corner_vbo
-        p['u_opacity'] = 1.0
+        p['a_corner'] = gloo.VertexBuffer(_box_template())
         self.set_gl_state('translucent', depth_test=True)
-        self._n = 0
         self._box = None
         self._sh = None
         self._grid = None
@@ -755,14 +750,9 @@ class ShapesBricksVisual(Visual):
         self._tex = self._tex_bricks = self._tex_coarse = None
         self._slab = None
         self._flat_view = False
-        p['u_slab'] = (0.0, 0.0, 1.0, 0.0)
         p['u_slab_range'] = (0.0, 0.0)
         p['u_fade'] = 0.0
-        p['u_stack'] = (0.0, 0.0, 0.0, 0.0)
-        p['u_hw_max'] = 0.0
         p['u_move'] = (0.0, 0.0, 0.0, 0.0)
-        p['u_ordered'] = 0.0
-        p['u_slab_stack'] = 0.0
         self._move = None  # (shapes dragged, the latest shapes)
         self._settle_timer = None
         self.freeze()
@@ -788,7 +778,7 @@ class ShapesBricksVisual(Visual):
     def set_planes(self, planes):
         """Set the shapes of each stack of parallel planes.
 
-        planes: (key, matrix, data) for each stack: matrix: 4x4 (orthonormal)
+        planes: (matrix, data) for each stack: matrix: 4x4 (orthonormal)
         planes (x, y, z = the offset of each shape) -> visual; data: dict of
         paths ((N, 2) in the planes), closed, fill_color, edge_color,
         edge_width, z (offset of each shape, or None) and sources (the
@@ -811,7 +801,6 @@ class ShapesBricksVisual(Visual):
     def _set_shapes(self, sh):
         self._end_move()
         if sh is None:
-            self._n = 0
             self._sh = None
             self._clear_bricks()
             self.update()
@@ -923,14 +912,12 @@ class ShapesBricksVisual(Visual):
         outlines = _outlines(sh)
         levels = 1.5 ** np.arange(12)
         for coarsen in levels:
-            grid = make_grid(
-                v3, sh['hw'], stack=stack, n_edges=len(v3), coarsen=coarsen
-            )
+            grid = make_grid(v3, sh['hw'], stack=stack, coarsen=coarsen)
             if coarsen < levels[-1]:
                 lists = _estimate_texels(sh, outlines, grid)
                 if (SHAPE_TEXELS * cap + lists) * 1.5 > _MAX_TEXELS:
                     continue
-            chunks = _build_all(sh, grid, all_k)
+            chunks = _build_all(sh, grid)
             need = texels([o for o, _ in chunks])
             if need * 1.5 <= _MAX_TEXELS:
                 break
@@ -962,17 +949,16 @@ class ShapesBricksVisual(Visual):
             self.shared_program, rows, bricks.shape[1::-1]
         )
         self._box = (grid['g0'], grid['g0'] + n * grid['b'])
-        self._n = n_s
         self.last_edit = ('full', len(self._bricks))
 
     def _sync_march_uniforms(self, p, data_rows, bricks_shape):
         grid = self._grid
         n = grid['n']
         p['u_data'] = self._tex
-        p['u_tex_shape'] = (_TEX_WIDTH, data_rows)
+        p['u_tex_width'] = _TEX_WIDTH
         p['u_tex_inv'] = (1.0 / _TEX_WIDTH, 1.0 / data_rows)
         p['u_bricks'] = self._tex_bricks
-        p['u_bricks_shape'] = bricks_shape
+        p['u_bricks_width'] = bricks_shape[0]
         p['u_bricks_inv'] = (1.0 / bricks_shape[0], 1.0 / bricks_shape[1])
         p['u_margin'] = float(grid['margin'])
         p['u_b'] = grid['b'].astype(np.float32)
@@ -1003,7 +989,6 @@ class ShapesBricksVisual(Visual):
         tab[ks, 2, :3] = sh['ux'][ks]
         tab[ks, 2, 3] = sh['closed'][ks]
         tab[ks, 3, :3] = sh['uy'][ks]
-        tab[ks, 3, 3] = 0
         tab[ks, 4] = sh['fill'][ks]
         tab[ks, 5] = sh['edge'][ks]
         if upload:
@@ -1111,7 +1096,7 @@ class ShapesBricksVisual(Visual):
         else:
             self._tex_coarse.set_data(coarse)
         cs = coarse.shape[1::-1]
-        p['u_coarse_shape'] = cs
+        p['u_coarse_width'] = cs[0]
         p['u_coarse_inv'] = (1.0 / cs[0], 1.0 / cs[1])
         p['u_nc'] = nc.astype(np.float32)
 
@@ -1177,7 +1162,6 @@ class ShapesBricksVisual(Visual):
             | np.any(sh['edge'][:m] != old['edge'][:m], axis=1)
         )
         self._sh = sh
-        self._n = n
         if not changed:
             if len(recolor):
                 self._write_shapes(recolor)
@@ -1245,16 +1229,13 @@ class ShapesBricksVisual(Visual):
 
     @property
     def n_shapes(self):
-        return self._n
+        return 0 if self._sh is None else len(self._sh['paths'])
 
     def _prepare_transforms(self, view) -> None:
         pass
 
-    def _prepare_draw(self, view):
-        return True
-
     def draw(self):
-        if not self.visible or not self._n:
+        if not self.visible or self._sh is None:
             return
         vis_to_fb = _matrix(
             self.transforms.get_transform('visual', 'framebuffer')
@@ -1327,7 +1308,7 @@ class ShapesBricksVisual(Visual):
         p['u_flat_depth'] = flat_depth
         dz = 0.5 * (1.0 - a_fb[2]) if a_fb[2] < 0.5 else -0.5 * (1.0 + a_fb[2])
         p['u_dz'] = float(dz) or 0.5
-        p['u_ordered'] = 1.0 + self._one_plane_in_slab()
+        p['u_one_plane'] = self._one_plane_in_slab()
         k = grid['stack']
         p['u_slab_stack'] = float(
             self._slab is not None
@@ -1369,6 +1350,3 @@ class ShapesBricksVisual(Visual):
         return (
             int(np.searchsorted(u, hi, 'right') - np.searchsorted(u, lo)) <= 1
         )
-
-    def _compute_bounds(self, axis, view):
-        return None

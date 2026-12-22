@@ -27,7 +27,7 @@ class _SlabWindow(typing.NamedTuple):
     key: tuple  # (displayed dims, slice of the others)
     lo: float
     hi: float
-    at: tuple  # (the slice and view last shown)
+    at: tuple | None  # (the slab last shown; None: a 3D view)
     lines: list[int]  # shapes not in a plane
     paths: list[np.ndarray]  # their outlines
 
@@ -64,7 +64,9 @@ class ShapesBricksLayer:
         high[thin] += 0.5
         d = dims3[0]
         key = (dims3, tuple(low[others]), tuple(high[others]))
-        at = (tuple(point), tuple(m_left), tuple(m_right), view3)
+        # (only the depth: the slice is NaN along displayed dims, and NaN
+        # never compares equal)
+        at = None if view3 else (low[d], high[d], bool(thin[d]))
         requested = (-np.inf, np.inf) if view3 else (low[d], high[d])
         win = self._slab_window
         if (

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 
 import numpy as np
 from vispy import gloo
@@ -257,28 +258,35 @@ def make_grid(
     pad = _PAD * size
     b0 = size / _BRICKS
     b = np.full(3, b0 * (1.0 if stack is not None else coarsen))
-    # (at least the widest stroke: see the ownership of strokes in the fragment shader)
-    margin = max(0.125 * b0, 2.0 * float(np.max(hw, initial=0.0)))
+    across = b0
+    if stack is not None:
+        k, offsets = stack
+        # (the offsets of the planes, sorted)
+        planes = u = np.unique(np.round(np.asarray(offsets, np.float64), 9))
+        o2 = [i for i in range(3) if i != k]
+        area = float(np.prod(np.maximum(hi3[o2] - lo3[o2], 1e-3 * size)))
+        per_plane = max(len(v3) / len(u), 1.0)
+        across = float(
+            np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 16, b0)
+        )
+    # (less in narrow bricks, as each lists all the edges within it; at least
+    # the widest stroke: see the ownership of strokes in the fragment shader)
+    margin = max(
+        0.125 * max(across, 0.5 * b0), 2.0 * float(np.max(hw, initial=0.0))
+    )
     rmax = float(np.max(hw, initial=0.0)) + margin
     g0 = lo3 - pad - rmax - 1e-6 * size
     flat = None
-    planes = None  # (the offsets of the planes of a stack, sorted)
-    if stack is not None:
-        k, offsets = stack
-        u = np.unique(np.round(np.asarray(offsets, np.float64), 9))
-        planes = u
+    if stack is None:
+        planes = None
+    else:
         if len(u) > 1:
             s = float(np.clip(np.diff(u).min(), b0 / 8, b0))
             # (_STACK_PLANES planes per brick, the boundaries between them)
             b[k] = max(min(_STACK_PLANES * s, b0), s)
             m = np.ceil((u[0] - 0.5 * s - g0[k]) / b[k])
             g0[k] = u[0] - 0.5 * s - m * b[k]
-        o2 = [i for i in range(3) if i != k]
-        area = float(np.prod(np.maximum(hi3[o2] - lo3[o2], 1e-3 * size)))
-        per_plane = max(len(v3) / len(u), 1.0)
-        b[o2] = coarsen * float(
-            np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 16, b0)
-        )
+        b[o2] = coarsen * across
         if len(u) == 1:
             # one plane (e.g. a 2D layer): one brick deep, the plane in its
             # middle, thick enough for the strokes of incremental edits (see
@@ -694,22 +702,25 @@ def _near(sh, grid, lo, hi):
     )
 
 
-def _build_all(sh, grid):
+def _build_all(sh, grid, v3):
     """Build all shapes in the grid: [(lists, rect)], in slabs
-    of the grid (along its longest axis) built in threads (numpy releases
-    the GIL in most of the work), if there are many points."""
+    of the grid (along its longest axis) with about as many points each,
+    built in threads (numpy releases the GIL in most of the work), if there
+    are many points."""
     n = grid['n']
     ax = int(np.argmax(n))
-    n_v = sum(map(len, sh['paths']))
+    n_v = len(v3)
     k = min(_THREADS, int(n[ax]), max(n_v // _PER_THREAD, 1))
     if k == 1:
         rect = (np.zeros(3, np.int64), n - 1)
         return [(build_bricks(sh, grid), rect)]
-    cuts = np.linspace(0, n[ax], k + 1).astype(np.int64)
+    at = np.partition(v3[:, ax], cuts := np.arange(1, k) * n_v // k)[cuts]
+    cuts = np.round((at - grid['g0'][ax]) / grid['b'][ax]).astype(np.int64)
+    cuts = np.unique(np.concatenate([[0], cuts, [n[ax]]]))
     rects = []
-    for i in range(k):
+    for start, stop in pairwise(cuts):
         lo, hi = np.zeros(3, np.int64), n - 1
-        lo[ax], hi[ax] = cuts[i], cuts[i + 1] - 1
+        lo[ax], hi[ax] = start, stop - 1
         rects.append((lo, hi))
 
     def build(rect):
@@ -910,7 +921,7 @@ class ShapesBricksVisual(Visual):
                 lists = _estimate_texels(sh, outlines, grid)
                 if (SHAPE_TEXELS * cap + lists) * 1.5 > _MAX_TEXELS:
                     continue
-            chunks = _build_all(sh, grid)
+            chunks = _build_all(sh, grid, v3)
             need = texels([o for o, _ in chunks])
             if need * 1.5 <= _MAX_TEXELS:
                 break

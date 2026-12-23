@@ -994,6 +994,25 @@ def test_flat_bricks_list_only_edges_near_them():
     assert far.max() <= reach
 
 
+def test_threads_share_crowded_layers(monkeypatch):
+    """(most points in a small part of the layer: about as many each)"""
+    monkeypatch.setattr(sb, '_THREADS', 4)
+    monkeypatch.setattr(sb, '_PER_THREAD', 1000)
+    rng = np.random.default_rng(0)
+    at = np.vstack(
+        [rng.uniform(0, 300, (100, 2)), rng.uniform(40, 80, (1900, 2))]
+    )
+    sh = sb._gather(
+        [(np.eye(4), _path_data([p + 0.05 * _SQUARE for p in at]))]
+    )
+    sh['aabb'], v3 = sb._aabb(sh, np.arange(len(at)))
+    grid = sb.make_grid(v3, sh['hw'], stack=sb._stack(sh))
+    chunks = sb._build_all(sh, grid, v3)
+    assert len(chunks) == 4
+    segments = [len(out['segs']) for out, _ in chunks]
+    assert max(segments) < 2 * np.mean(segments)
+
+
 def test_ellipses_between_slices_keep_their_plane():
     """(their bounding box is rounded: it does not tell the plane)"""
     get_settings().experimental.shapes_renderer = 'bricks'

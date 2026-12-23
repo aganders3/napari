@@ -95,6 +95,25 @@ float orient(vec2 a, vec2 b, vec2 c) {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
+// One edge (a, b) of a shape, for a ray that hits the plane at p: toggles
+// inside if it separates p from the origin; dist2: the least distance to the
+// ray, squared. warp: the direction of the ray in the plane, and how much to
+// shrink the plane along it to see it across the ray (1 / (1 + cosine)).
+void test_edge(vec4 ab, vec2 p, vec3 warp, inout bool inside, inout float dist2) {
+    vec2 a = ab.xy;
+    vec2 ev = ab.zw - a;
+    vec2 pa = p - a;
+    if (((orient(a, ab.zw, vec2(0.0)) > 0.0) != (orient(a, ab.zw, p) > 0.0))
+        && ((orient(vec2(0.0), p, a) > 0.0)
+            != (orient(vec2(0.0), p, ab.zw) > 0.0))) {
+        inside = !inside;
+    }
+    ev -= warp.z * dot(warp.xy, ev) * warp.xy;
+    pa -= warp.z * dot(warp.xy, pa) * warp.xy;
+    vec2 dv = pa - clamp(dot(pa, ev) / max(dot(ev, ev), 1e-30), 0.0, 1.0) * ev;
+    dist2 = min(dist2, dot(dv, dv));
+}
+
 // Whether a point is on the hidden side of a clipping plane.
 bool clipped(vec3 point) {
     return $clip_with_planes((u_vis_to_clip * vec4(point, 1.0)).xyz) < 0.0;
@@ -192,14 +211,17 @@ void main() {
     float tk[MAX_K + 1];
     float sk[MAX_K + 1];
     // If all strokes hit within the ray's margin of their planes, the
-    // plane lists already give the compositing order.
+    // plane lists already give the compositing order. Strokes thinner than a
+    // pixel are drawn on their planes too, unless those are nearly edge-on.
     float ray_normal = dot(rd, u_stack.xyz);
     bool perpendicular = abs(ray_normal) == 1.0 && rd.xy == vec2(0.0);
     float px_max = max(px_at(t0), px_at(t1));
     float stroke_reach = max(u_hw_max, 0.5 * px_max) + 0.5 * px_max;
     bool sorted_by_plane = u_stack.w > 1.5 && u_move.w < 0.5 &&
         ((perpendicular && (!u_slab || u_stack.z == 1.0))
-            || (!u_slab && abs(ray_normal) * u_margin > stroke_reach + slack));
+            || (!u_slab
+                && (abs(ray_normal) * u_margin > stroke_reach + slack
+                    || (u_hw_max < 0.5 * px_max && abs(ray_normal) > 0.125))));
     vec3 cblk = vec3(-1.0);
     float coarse_n = 0.0;
     // Walk occupied bricks front to back.
@@ -319,7 +341,8 @@ void main() {
                     fill_t = abs(dn) > 1e-6 ? clamp(plane_t, ts0, ts1) : 0.5 * (ts0 + ts1);
                 }
                 bool owns_fill = fill_t >= t_in && fill_t < t_out;
-                if (sorted_by_plane && !owns_fill) continue;
+                if (sorted_by_plane
+                    && (!owns_fill || clipped(ro + fill_t * rd))) continue;
                 if (!owns_fill) {
                     // Reject a brick whose ray interval stays beyond the stroke.
                     float s_in = dot(N, pass_origin + t_in * rd - R);
@@ -385,67 +408,88 @@ void main() {
                 // (float32 rounding of the order)
                 rq += 1e-5 * length(u_b);
                 float rq2 = rq * rq;
-                vec2 suv = texel_uv(seg0, u_tex_width, u_tex_inv);
-                for (int k = 0; k < 1048576; k++) {
+                vec3 warp = vec3(local_direction.xy, 1.0 / (1.0 + abs(dn)));
+                // The edges are read four at a time: a pixel with thousands
+                // of them, waiting for each, holds up the whole frame.
+                for (int k = 0; k < 1048576; k += 4) {
                     if (float(k) >= n_seg) break;
-                    vec4 ab = texture2D(u_data, suv);
-                    suv.x += u_tex_inv.x;
-                    if (suv.x >= 1.0) { suv.x -= 1.0; suv.y += u_tex_inv.y; }
-                    vec2 a = ab.xy;
-                    vec2 b = ab.zw;
-                    vec2 ev = b - a;
-                    float ee = max(dot(ev, ev), 1e-30);
-                    vec2 cn = a + clamp(-dot(a, ev) / ee, 0.0, 1.0) * ev;
+                    vec4 edges[4];
+                    float i0 = seg0 + float(k);
+                    edges[0] = fetch(i0);
+                    edges[1] = fetch(i0 + 1.0);
+                    edges[2] = fetch(i0 + 2.0);
+                    edges[3] = fetch(i0 + 3.0);
+                    vec2 e0 = edges[0].zw - edges[0].xy;
+                    vec2 cn = edges[0].xy + clamp(-dot(edges[0].xy, e0)
+                        / max(dot(e0, e0), 1e-30), 0.0, 1.0) * e0;
                     if (dot(cn, cn) > rq2) break;
-                    if (do_fill) {
-                        if (((orient(a, b, ref) > 0.0) != (orient(a, b, p) > 0.0))
-                            && ((orient(ref, p, a) > 0.0)
-                                != (orient(ref, p, b) > 0.0))) {
-                            inside = !inside;
+                    for (int j = 0; j < 4; j++) {
+                        if (float(k + j) >= n_seg) break;
+                        vec4 ab = edges[j];
+                        if (sorted_by_plane) {
+                            // (fill and stroke, both where the ray hits the plane)
+                            test_edge(ab, p, warp, inside, d2p);
+                            continue;
                         }
-                        vec2 pa = p - a;
-                        vec2 dv = pa - clamp(dot(pa, ev) / ee, 0.0, 1.0) * ev;
-                        d2p = min(d2p, dot(dv, dv));
-                    }
-                    if (do_stroke) {
-                        float q_lo = 0.0;
-                        float q_hi = 1.0;
-                        if (u_slab) {
-                            float da = sR + a.x * aux + a.y * auy;
-                            float de = ev.x * aux + ev.y * auy;
-                            if (abs(de) > 1e-12) {
-                                float qa = (u_slab_range.x - da) / de;
-                                float qb = (u_slab_range.y - da) / de;
-                                q_lo = max(q_lo, min(qa, qb));
-                                q_hi = min(q_hi, max(qa, qb));
-                            } else if (da < u_slab_range.x || da > u_slab_range.y) {
-                                q_hi = -1.0;
+                        vec2 a = ab.xy;
+                        vec2 b = ab.zw;
+                        vec2 ev = b - a;
+                        float ee = max(dot(ev, ev), 1e-30);
+                        if (do_fill) {
+                            if (((orient(a, b, ref) > 0.0) != (orient(a, b, p) > 0.0))
+                                && ((orient(ref, p, a) > 0.0)
+                                    != (orient(ref, p, b) > 0.0))) {
+                                inside = !inside;
+                            }
+                            vec2 pa = p - a;
+                            vec2 dv = pa - clamp(dot(pa, ev) / ee, 0.0, 1.0) * ev;
+                            d2p = min(d2p, dot(dv, dv));
+                        }
+                        if (do_stroke) {
+                            float q_lo = 0.0;
+                            float q_hi = 1.0;
+                            if (u_slab) {
+                                float da = sR + a.x * aux + a.y * auy;
+                                float de = ev.x * aux + ev.y * auy;
+                                if (abs(de) > 1e-12) {
+                                    float qa = (u_slab_range.x - da) / de;
+                                    float qb = (u_slab_range.y - da) / de;
+                                    q_lo = max(q_lo, min(qa, qb));
+                                    q_hi = min(q_hi, max(qa, qb));
+                                } else if (da < u_slab_range.x || da > u_slab_range.y) {
+                                    q_hi = -1.0;
+                                }
+                            }
+                            if (q_lo > q_hi) continue;
+                            vec3 A = vec3(a, 0.0);
+                            vec3 E = vec3(ev, 0.0);
+                            vec3 w0 = local_origin - A;
+                            float re = dot(local_direction, E);
+                            float den = ee - re * re;
+                            float sq = den > 1e-9 * ee
+                                ? clamp((dot(E, w0) - re * dot(local_direction, w0)) / den, q_lo, q_hi)
+                                : q_lo;
+                            vec3 q = A + sq * E;
+                            float t = dot(q - local_origin, local_direction);
+                            vec3 delta = local_origin + t * local_direction - q;
+                            float dist2 = dot(delta, delta);
+                            // The plane's brick owns nearby stroke hits. Otherwise
+                            // the brick containing the stroke hit owns it.
+                            bool at_plane = abs(t - fill_t) <= u_margin;
+                            t = clamp(t, t0, t1);
+                            bool mine = at_plane ? owns_fill : (t >= t_in && t < t_out);
+                            if (mine && dist2 < dray2 && !clipped(ro + t * rd)) {
+                                dray2 = dist2;
+                                stroke_t = t;
+                                stroke_at_plane = at_plane;
                             }
                         }
-                        if (q_lo > q_hi) continue;
-                        vec3 A = vec3(a, 0.0);
-                        vec3 E = vec3(ev, 0.0);
-                        vec3 w0 = local_origin - A;
-                        float re = dot(local_direction, E);
-                        float den = ee - re * re;
-                        float sq = den > 1e-9 * ee
-                            ? clamp((dot(E, w0) - re * dot(local_direction, w0)) / den, q_lo, q_hi)
-                            : q_lo;
-                        vec3 q = A + sq * E;
-                        float t = dot(q - local_origin, local_direction);
-                        vec3 delta = local_origin + t * local_direction - q;
-                        float dist2 = dot(delta, delta);
-                        // The plane's brick owns nearby stroke hits. Otherwise
-                        // the brick containing the stroke hit owns it.
-                        bool at_plane = abs(t - fill_t) <= u_margin;
-                        t = clamp(t, t0, t1);
-                        bool mine = at_plane ? owns_fill : (t >= t_in && t < t_out);
-                        if (mine && dist2 < dray2 && !clipped(ro + t * rd)) {
-                            dray2 = dist2;
-                            stroke_t = t;
-                            stroke_at_plane = at_plane;
-                        }
                     }
+                }
+                if (sorted_by_plane) {
+                    dray2 = d2p;
+                    stroke_t = fill_t;
+                    stroke_at_plane = true;
                 }
                 float fill_a = 0.0;
                 if (do_fill) {

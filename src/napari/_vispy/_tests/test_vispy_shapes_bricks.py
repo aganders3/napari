@@ -1002,6 +1002,52 @@ def test_flat_bricks_list_only_edges_near_them():
     assert grid['margin'] <= max(0.25 * b[0], 1.0)
 
 
+def test_tilted_shapes_are_listed_only_where_their_plane_reaches():
+    """... with the plane's normal, to skip it before reading the shape."""
+    rng = np.random.default_rng(6)
+    n = 200
+    axes = np.linalg.qr(rng.normal(size=(n, 3, 3)))[0]
+    sh = {
+        'o': rng.uniform(0, 100, (n, 3)),
+        'ux': axes[:, 0],
+        'uy': axes[:, 1],
+        'closed': np.ones(n, bool),
+        'hw': np.full(n, 0.5),
+        'paths': [_SQUARE.astype(float)] * n,
+    }
+    normals = np.cross(sh['ux'], sh['uy'])
+    v3 = sb._to_3d(sh, np.repeat(np.arange(n), 4), np.tile(_SQUARE, (n, 1)))
+    grid = sb.make_grid(v3, sh['hw'])
+    brick, shape, inside, *_ = sb.build_bricks(sh, grid)['ent']
+    assert inside.any()
+    center = grid['g0'] + (sb._brick_ijk(brick, grid['n']) + 0.5) * grid['b']
+    half = 0.5 * grid['b'] + 0.5 + grid['margin']
+    off = np.abs(((center - sh['o'][shape]) * normals[shape]).sum(1))
+    assert np.all(off <= np.abs(normals[shape]) @ half + 1e-9)
+
+    x, y = sb._octahedral(normals).T
+    z = 1 - np.abs(x) - np.abs(y)
+    t = np.maximum(-z, 0)
+    decoded = np.c_[x - np.copysign(t, x), y - np.copysign(t, y), z]
+    decoded /= np.linalg.norm(decoded, axis=1, keepdims=True)
+    np.testing.assert_allclose(decoded, normals, atol=1e-12)
+
+
+def test_wide_strokes_get_wide_bricks():
+    """(else each edge is in the lists of many bricks)"""
+    rng = np.random.default_rng(7)
+    points = np.c_[rng.uniform(0, 1000, (100_000, 2)), np.zeros(100_000)]
+
+    def width(hw):
+        stack = (2, np.zeros(1))
+        return sb.make_grid(points, np.array([hw]), stack=stack)['b'][0]
+
+    assert width(0.1) < 9
+    assert width(2.0) == pytest.approx(9)
+    # (at most as wide as in a sparse layer)
+    assert width(100.0) == pytest.approx(1000 / sb._BRICKS, rel=0.01)
+
+
 def test_threads_share_crowded_layers(monkeypatch):
     """(most points in a small part of the layer: about as many each)"""
     monkeypatch.setattr(sb, '_THREADS', 4)

@@ -72,6 +72,8 @@ uniform bool u_one_plane;
 uniform mat4 u_vis_to_clip;
 
 const int MAX_K = 16;
+// A ray stops here: the shapes behind change a color by at most 3%.
+const float OPAQUE = 0.97;
 const float LOD_CROWD = 1024.0;
 // The bricks per pixel where the averages start to show, and where only they do.
 const float LOD_FROM = 0.35;
@@ -150,6 +152,15 @@ float add_node(vec3 c, float w, vec3 crossed, inout vec4 acc) {
     float a = 1.0 - past.x * past.y * past.z;
     acc += (1.0 - acc.a) * a * vec4(rgb, 1.0);
     return a;
+}
+
+// A unit vector from its octahedral coordinates (see _octahedral).
+vec3 decode_normal(vec2 q) {
+    vec3 n = vec3(q, 1.0 - abs(q.x) - abs(q.y));
+    float t = max(-n.z, 0.0);
+    n.x -= n.x >= 0.0 ? t : -t;
+    n.y -= n.y >= 0.0 ? t : -t;
+    return normalize(n);
 }
 
 vec3 from_fb(vec3 d) {
@@ -334,7 +345,7 @@ void main() {
                 if (t_end > t_in && !clipped(ro + t_mid * rd)) {
                     float a = add_node(blk, w, abs(d) * (t_end - t_in), acc);
                     if (a > 1e-4) t_hit = min(t_hit, t_mid);
-                    if (acc.a > 0.998) break;
+                    if (acc.a > OPAQUE) break;
                 }
             }
             if (t_exit >= t1) break;
@@ -355,6 +366,7 @@ void main() {
         float t_out = min(min(tm.x, tm.y), min(tm.z, t1));
         // the brick center, from the anchor
         vec3 bc = (c + 0.5 - u_ca - u_fa) * u_b;
+        float px_out = px_at(t_out);
         int nk = 0;
         vec4 before = acc;
         float cnt = floor(bk.y + 0.5);
@@ -371,7 +383,7 @@ void main() {
         bool ordered = u_move.w < 0.5 && u_stack.w > 0.5
             && (sorted_by_plane || u_one_plane || bk.z == bk.w);
         bool opaque = false;
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = u_move.w > 0.5 ? 0 : 1; pass < 2; pass++) {
             vec4 pass_brick = bk;
             vec3 pass_center = bc;
             vec3 pass_origin = ro;
@@ -416,6 +428,23 @@ void main() {
                 float ei = 2.0 * (e0 + slot);
                 if (reverse_planes) ei += 2.0 * fetch_from(list, ei + 1.0).w;
                 vec4 ent = fetch_from(list, ei);
+                vec3 R;
+                vec3 N = u_stack.xyz;
+                if (u_stack.w > 0.5) {
+                    R = pass_center + ent.w * N;
+                } else {
+                    vec4 ref_texel = fetch_from(list, ei + 1.0);
+                    R = pass_center + ref_texel.xyz;
+                    N = decode_normal(vec2(ent.w, ref_texel.w));
+                }
+                // The ray stays on one side of the plane in this brick, beyond
+                // any stroke: skip the shape before reading more about it.
+                if (!u_slab) {
+                    float s_in = dot(N, pass_origin + t_in * rd - R);
+                    float s_out = dot(N, pass_origin + t_out * rd - R);
+                    if (s_in * s_out > 0.0
+                        && min(abs(s_in), abs(s_out)) > u_hw_max + px_out + slack) continue;
+                }
                 float shape = floor(abs(ent.x) + 0.5) - 1.0;
                 float sh = SHAPE_TEXELS * shape;
                 // (the ray past the bounding ball of the shape: skip it)
@@ -429,9 +458,9 @@ void main() {
                 if ((pass == 0) != (s0.x > 0.5)) continue;
                 vec4 s1 = fetch(sh + 2.0);
                 vec3 UY = fetch(sh + 3.0).xyz;
-                vec3 R = pass_center + fetch_from(list, ei + 1.0).xyz;
+                R = pass_center + fetch_from(list, ei + 1.0).xyz;
                 vec3 UX = s1.xyz;
-                vec3 N = u_stack.w > 0.5 ? u_stack.xyz : cross(UX, UY);
+                if (u_stack.w < 0.5) N = cross(UX, UY);
                 float hw0 = s0.w;
                 float dn = dot(N, rd);
                 float plane_t = abs(dn) > 1e-9 ? dot(N, R - pass_origin) / dn : 1e30;
@@ -622,7 +651,7 @@ void main() {
                     acc.rgb += (1.0 - acc.a) * rgb;
                     acc.a += (1.0 - acc.a) * a;
                     t_hit = min(t_hit, hit_t);
-                    opaque = acc.a > 0.998;
+                    opaque = acc.a > OPAQUE;
                     continue;
                 }
                 int j = nk;
@@ -661,7 +690,7 @@ void main() {
             }
             acc = mix(acc, before, fade);
         }
-        if (acc.a > 0.998 || t_out >= t1) break;
+        if (acc.a > OPAQUE || t_out >= t1) break;
         if (tm.x <= tm.y && tm.x <= tm.z) {
             c.x += st.x;
             tm.x += inv.x;

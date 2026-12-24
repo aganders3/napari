@@ -163,6 +163,14 @@ def _rows(a, width=None):
     return out.reshape(h, w, 4)
 
 
+def _octahedral(normals):
+    """Unit vectors (n, 3) as (n, 2) points of an unfolded octahedron."""
+    x, y, z = (normals / np.abs(normals).sum(1)[:, None]).T
+    fx = np.where(x >= 0, 1.0, -1.0) * (1 - np.abs(y))
+    fy = np.where(y >= 0, 1.0, -1.0) * (1 - np.abs(x))
+    return np.column_stack([np.where(z < 0, fx, x), np.where(z < 0, fy, y)])
+
+
 def _runs(counts):
     """Runs of counts elements each, one after the other: the run of each
     element, and its position in the run."""
@@ -283,6 +291,9 @@ def make_grid(
         across = float(
             np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 64, b0)
         )
+        # (not much smaller than the strokes reach (with the margin: 3 half
+        # widths), or each edge is in the lists of many bricks)
+        across = max(across, min(4.5 * float(np.max(hw, initial=0.0)), b0))
     # (less in narrow bricks, at most a quarter of them, as each lists all the
     # edges within it; at least the widest stroke: see the ownership of
     # strokes in the fragment shader)
@@ -509,6 +520,14 @@ def build_bricks(shapes, grid, rect=None):
         ref, ent_local, verts[fe], verts[nxt[fe]], sid[fe], closed
     )
     keep = inside | (cnt > 0)
+    if ks is None:
+        # (only the shapes whose plane, and bounding box, come within reach of
+        # the brick: the edges were found around its center, more widely)
+        box = 0.5 * b + reach[ent_local][:, None]
+        off = np.abs((rel * nrm[ent_local]).sum(1))
+        keep &= off <= (np.abs(nrm[ent_local]) * box).sum(1)
+        keep &= np.all(slo[ent_local] <= cen_e + box, axis=1)
+        keep &= np.all(shi[ent_local] >= cen_e - box, axis=1)
     ent_brick, ent_local = ent_brick[keep], ent_local[keep]
     pos, cnt, ref, inside = pos[keep], cnt[keep], ref[keep], inside[keep]
     # (from the brick center: the reference point; from it: the segments,
@@ -1159,6 +1178,10 @@ class ShapesBricksVisual(Visual):
             )
             pos, cnt, ref, off = pos[order], cnt[order], ref[order], off[order]
         mirror = np.zeros(n_e)
+        if k is None and n_e:
+            # (not a stack: the normal of the plane, in their place)
+            normals = np.cross(self._sh['ux'], self._sh['uy'])
+            off, mirror = _octahedral(normals)[ent_shape].T
         if k is not None and n_e:
             # Mirror each coplanar run when traversing the list backwards
             # so reversing the plane order preserves the coplanar z-order.

@@ -1078,13 +1078,13 @@ def test_resize_display_rebuilds_do_not_scale_with_selection():
 
         rebuilds = []
         # proxy for full mesh rebuild, so count calls
-        original = layer._data_view._update_displayed_triangles_to_shape_index
+        original = layer._data_view._update_displayed_vertices_to_shape_num
 
         def counting(displayed_indices):
             rebuilds.append(displayed_indices)
             return original(displayed_indices)
 
-        layer._data_view._update_displayed_triangles_to_shape_index = counting
+        layer._data_view._update_displayed_vertices_to_shape_num = counting
         _drag(layer, corner, fixed + 2 * (corner - fixed))
         return len(rebuilds)
 

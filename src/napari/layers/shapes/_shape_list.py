@@ -11,7 +11,11 @@ import numpy.typing as npt
 from napari.layers.shapes._mesh import Mesh
 from napari.layers.shapes._shapes_constants import ShapeType, shape_classes
 from napari.layers.shapes._shapes_models import Line, Path, Shape
-from napari.layers.shapes._shapes_utils import triangles_intersect_box
+from napari.layers.shapes._shapes_models.shape import _meshes_enabled
+from napari.layers.shapes._shapes_utils import (
+    outline_segments,
+    segments_cross_box,
+)
 from napari.layers.shapes.shape_types import (
     CoordinateArray,
     CoordinateDtype,
@@ -24,11 +28,6 @@ from napari.layers.shapes.shape_types import (
     TriangleDtype,
     ZOrderArray,
     ZOrderDtype,
-)
-from napari.utils.geometry import (
-    inside_triangles,
-    intersect_line_with_triangles,
-    line_in_triangles_3d,
 )
 
 
@@ -612,17 +611,10 @@ class ShapeList:
 
         self._ndisplay = ndisplay
         self._mesh.ndisplay = self.ndisplay
-        shapes = self.shapes
-        face_color = self._face_color
-        edge_color = self._edge_color
-
         with self.batched_updates():
-            for shape in shapes:
+            for shape in self.shapes:
                 shape.ndisplay = self.ndisplay
-            self.remove_all()
-            self._add_multiple_shapes(
-                shapes, face_colors=face_color, edge_colors=edge_color
-            )
+            self._readd_all()
 
     @property
     def slice_keys(
@@ -630,6 +622,24 @@ class ShapeList:
     ) -> np.ndarray[tuple[int, Literal[2], int], np.dtype[np.int64]]:
         """(N, 2, P) array: slice key for each shape."""
         return np.array([s.slice_key for s in self.shapes])
+
+    def _remesh(self) -> None:
+        """Recompute the outlines and meshes of all shapes, e.g. after the
+        renderer changed (only the mesh renderer triangulates them)."""
+        with self.batched_updates():
+            for shape in self.shapes:
+                shape._update_displayed_data()
+            self._readd_all()
+
+    def _readd_all(self) -> None:
+        """Rebuild the arrays of all shapes, after their meshes changed."""
+        shapes = self.shapes
+        face_color = self._face_color
+        edge_color = self._edge_color
+        self.remove_all()
+        self._add_multiple_shapes(
+            shapes, face_colors=face_color, edge_colors=edge_color
+        )
 
     @property
     def shape_types(self) -> list[str]:
@@ -704,47 +714,36 @@ class ShapeList:
             self._clear_cache()
             self._update_displayed()
 
-    def _update_displayed_triangles_to_shape_index(
-        self, displayed_indices: IndexArray
-    ) -> None:
-        """Update the displayed triangles to shape index mapping."""
-        if (
-            self._mesh.displayed_triangles_to_shape_index.shape[0]
-            != self._mesh.displayed_triangles.shape[0]
-        ):
-            self._mesh.displayed_triangles_to_shape_index = np.full(
-                self._mesh.displayed_triangles.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._mesh.triangles_index[i]
-            end = self._mesh.triangles_index[i + 1]
-            elem_num = end - begin
-            self._mesh.displayed_triangles_to_shape_index[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
-
     def _update_displayed_vertices_to_shape_num(
         self, displayed_indices: IndexArray
     ) -> None:
         """Update the displayed vertices to shape index mapping."""
-        if (
-            self.displayed_vertices_to_shape_num.shape[0]
-            != self.displayed_vertices.shape[0]
-        ):
-            self.displayed_vertices_to_shape_num = np.full(
-                self.displayed_vertices.shape[0], -1, dtype=IndexDtype
+        self.displayed_vertices_to_shape_num = np.repeat(
+            displayed_indices.astype(IndexDtype),
+            np.diff(self._vertices_index)[displayed_indices],
+        )
+
+    def _slice_match(self):
+        """The (lower, upper) ends of the shapes along the dims not
+        displayed, and whether each end is in the current slice.
+
+        The mesh renderer draws a shape in the slice its ends round to. The
+        bricks renderer draws it wherever it is: halfway, in both slices.
+        """
+        slice_key = np.asarray(self.slice_key)
+        if slice_key.shape[-1] == 0:
+            # (all the dims are displayed, and so are all the shapes)
+            keys = np.zeros((len(self.shapes), 2, 0))
+            near = np.ones(keys.shape, dtype=bool)
+        elif _meshes_enabled():
+            keys = self.slice_keys
+            near = np.abs(keys - slice_key) < 0.5
+        else:
+            keys = np.array(
+                [s._data_range[:, s.dims_not_displayed] for s in self.shapes]
             )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._vertices_index[i]
-            end = self._vertices_index[i + 1]
-            elem_num = end - begin
-            self.displayed_vertices_to_shape_num[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
+            near = np.abs(keys - slice_key) <= 0.5
+        return keys[:, 0], keys[:, 1], (near[:, 0], near[:, 1])
 
     def _update_displayed(self) -> None:
         """Update the displayed data based on the slice key.
@@ -759,16 +758,11 @@ class ShapeList:
             self.__update_displayed_called += 1
             return
 
-        # The list slice key is repeated to check against both the min and
-        # max values stored in the shapes slice key.
-        slice_key = np.array([self.slice_key, self.slice_key])
-
-        # Slice key must exactly match mins and maxs of shape as then the
-        # shape is entirely contained within the current slice.
+        # Both the mins and maxs of a shape must match the slice key, as then
+        # the shape is entirely contained within the current slice.
         if len(self.shapes) > 0:
-            self._displayed = np.all(
-                np.abs(self.slice_keys - slice_key) < 0.5, axis=(1, 2)
-            )
+            _, _, (near_lower, near_upper) = self._slice_match()
+            self._displayed = np.all(near_lower & near_upper, axis=1)
         else:
             self._displayed = np.array([])
         disp_indices: IndexArray = np.nonzero(self._displayed)[0]
@@ -788,8 +782,6 @@ class ShapeList:
         self._mesh.displayed_triangles = self._mesh.triangles[
             z_order[triangle_ranges]
         ]
-
-        self._update_displayed_triangles_to_shape_index(disp_indices)
 
         self._mesh.displayed_triangles_colors = self._mesh.triangles_colors[
             z_order[triangle_ranges]
@@ -1504,8 +1496,10 @@ class ShapeList:
         edge_width : float
             thickness of lines and edges.
         """
-        self.shapes[index].edge_width = edge_width
-        self._update_mesh_vertices(index, edge=True)
+        shape = self.shapes[index]
+        shape.edge_width = edge_width
+        if shape.edge_vertices_count:
+            self._update_mesh_vertices(index, edge=True)
 
     @_batch_dec
     def update_edge_color(
@@ -1719,117 +1713,30 @@ class ShapeList:
         self.update(index)
         self._clear_cache()
 
-    def outline(
-        self, indices: int | Sequence[int]
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Finds outlines of shapes listed in indices
+    def outline(self, indices: int | Sequence[int]) -> list[np.ndarray]:
+        """Outlines of the shapes listed in indices.
 
         Parameters
         ----------
         indices : int | Sequence[int]
-            Location in list of the shapes to be outline.
-            If sequence, all elements should be ints
+            Location in list of the shapes to be outlined.
 
         Returns
         -------
-        centers : np.ndarray
-            Nx2 array of centers of outline
-        offsets : np.ndarray
-            Nx2 array of offsets of outline
-        triangles : np.ndarray
-            Mx3 array of any indices of vertices for triangles of outline
+        paths : list of np.ndarray
+            The displayed vertices of the outline of each shape (closed
+            outlines end with their first vertex again).
         """
-        if isinstance(indices, Sequence) and len(indices) == 1:
-            indices = indices[0]
         if not isinstance(indices, Sequence):
-            shape = self.shapes[indices]
-            return (
-                shape._edge_vertices,
-                shape._edge_offsets,
-                shape._edge_triangles,
-            )
-        return self.outlines(indices)
-
-    def outlines(
-        self, indices: Sequence[int]
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Finds outlines of shapes listed in indices, using chunked processing.
-
-        Parameters
-        ----------
-        indices : Sequence[int]
-            Location in list of the shapes to be outline.
-
-        Returns
-        -------
-        centers : np.ndarray
-            Nx2 array of centers of outline
-        offsets : np.ndarray
-            Nx2 array of offsets of outline
-        triangles : np.ndarray
-            Mx3 array of any indices of vertices for triangles of outline
-        """
-        # Based on benchmarking, a chunk_size of 500 provides a good balance
-        # of performance for a wide range of shape counts.
-        chunk_size = 500
-
-        if not indices:
-            return (
-                np.empty((0, self.ndisplay), dtype=CoordinateDtype),
-                np.empty((0, self.ndisplay), dtype=CoordinateDtype),
-                np.empty((0, 3), dtype=TriangleDtype),
-            )
-
-        centers_blocks = []
-        offsets_blocks = []
-        triangles_blocks = []
-        n_verts_cumsum = 0
-
-        for start in range(0, len(indices), chunk_size):
-            chunk_indices = indices[start : start + chunk_size]
-            chunk_shapes = [self.shapes[i] for i in chunk_indices]
-
-            chunk_centers = []
-            chunk_offsets = []
-            chunk_tris = []
-            n_verts_per_shape = []
-            n_tris_per_shape = []
-
-            for s in chunk_shapes:
-                verts = s._edge_vertices
-                chunk_centers.append(verts)
-                chunk_offsets.append(s._edge_offsets)
-                tris = s._edge_triangles
-                chunk_tris.append(tris)
-                n_verts_per_shape.append(verts.shape[0])
-                n_tris_per_shape.append(tris.shape[0])
-
-            centers = np.concatenate(chunk_centers)
-            offsets = np.concatenate(chunk_offsets)
-            triangles = np.concatenate(chunk_tris)
-
-            # Offset triangle indices within chunk and across blocks
-            if triangles.size > 0:
-                vert_offsets = np.zeros(
-                    len(n_verts_per_shape), dtype=triangles.dtype
-                )
-                if len(vert_offsets) > 1:
-                    np.cumsum(n_verts_per_shape[:-1], out=vert_offsets[1:])
-                tri_offsets = np.repeat(vert_offsets, n_tris_per_shape)
-                triangles = (
-                    triangles + tri_offsets[:, np.newaxis] + n_verts_cumsum
-                )
-
-            centers_blocks.append(centers)
-            offsets_blocks.append(offsets)
-            triangles_blocks.append(triangles)
-            n_verts_cumsum += centers.shape[0]
-
-        return (
-            np.concatenate(centers_blocks),
-            np.concatenate(offsets_blocks),
-            np.concatenate(triangles_blocks),
-        )
+            indices = [int(indices)]  # pyrefly: ignore [bad-argument-type]
+        paths = []
+        for i in indices:
+            shape = self.shapes[i]
+            path = shape._edge_path
+            if shape._closed and len(path) > 2:
+                path = np.concatenate([path, path[:1]])
+            paths.append(path)
+        return paths
 
     def shapes_in_box(
         self, corners: np.ndarray[tuple[Literal[2], Literal[2]]]
@@ -1882,36 +1789,48 @@ class ShapeList:
         ) & np.all(shape_mins >= selection_min, axis=1)
 
         return [
-            num
+            int(num)
             for num, full_in in zip(
                 intersecting_indices, shapes_full_in_mask, strict=True
             )
             if full_in
-            or triangles_intersect_box(
-                self._mesh.vertices[
-                    self._mesh.triangles[self._mesh_triangles_slice(num)]
-                ],
-                corners,
-            ).any()
+            or self._shape_touches_box(num, selection_min, selection_max)
         ]
+
+    def _shape_touches_box(self, index, lo, hi) -> bool:
+        """Whether the face (if filled) or outline of a shape touches the
+        box lo-hi (2D), counting its edge width."""
+        shape = self.shapes[index]
+        hw = 0.5 * shape.edge_width
+        lo, hi = lo - hw, hi + hw
+        path = np.asarray(shape._edge_path, dtype=float)
+        if not len(path):
+            return False
+        if np.any(np.all((path >= lo) & (path <= hi), axis=1)):
+            return True
+        a, b = outline_segments(path, shape._closed)
+        if len(a) and segments_cross_box(a, b, lo, hi):
+            return True
+        # the box is inside the face
+        closed = shape._closed and len(path) > 2
+        return bool(shape._filled and closed and shape._hit((lo + hi) / 2))
 
     @cached_property
     def _visible_shapes(self) -> list[tuple[int, Shape]]:
         slice_key = np.asarray(self.slice_key)
         if not len(slice_key) or not self.shapes:
             return list(enumerate(self.shapes))
-        # This key is a real-valued data coordinate while a shape's is whole
-        # slices, so match `_update_displayed`'s half-slice tolerance where the
-        # shape does not span, and keep exact containment where it does.
-        lower, upper = self.slice_keys[:, 0], self.slice_keys[:, 1]
-        visible = np.all(
-            np.where(
-                lower == upper,
-                np.abs(slice_key - lower) < 0.5,
-                (lower <= slice_key) & (slice_key <= upper),
-            ),
-            axis=1,
-        )
+        # This key is a real-valued data coordinate while a shape's (with
+        # meshes) is whole slices, so match `_update_displayed`'s half-slice
+        # tolerance where the shape does not span, and keep exact containment
+        # where it does.
+        lower, upper, (near_lower, near_upper) = self._slice_match()
+        spans = (lower <= slice_key) & (slice_key <= upper)
+        if _meshes_enabled():
+            visible = np.where(lower == upper, near_lower, spans)
+        else:
+            visible = spans | near_lower | near_upper
+        visible = np.all(visible, axis=1)
         return [(i, s) for i, s in enumerate(self.shapes) if visible[i]]
 
     @cached_property
@@ -1933,8 +1852,8 @@ class ShapeList:
         return np.array([s[0] for s in self._visible_shapes])
 
     def inside(self, coord):
-        """Determines if any shape at given coord by looking inside triangle
-        meshes. Looks only at displayed shapes
+        """Determines if any shape is at the given coord (on its face, if
+        filled, or its edge). Looks only at displayed shapes
 
         Parameters
         ----------
@@ -1957,31 +1876,18 @@ class ShapeList:
         inside_indices = np.flatnonzero(in_bbox)
         if inside_indices.size == 0:
             return None
-        try:
-            z_index = [
-                self._visible_shapes[i][1].z_index for i in inside_indices
-            ]
-            pos = np.argsort(z_index)
-            return self._visible_shapes[
-                next(
-                    inside_indices[p]
-                    for p in pos[::-1]
-                    if np.any(
-                        inside_triangles(
-                            self._visible_shapes[inside_indices[p]][
-                                1
-                            ]._all_triangles()
-                            - coord
-                        )
-                    )
-                )
-            ][0]
-        except StopIteration:
-            return None
+        visible = self._visible_shapes
+        z_index = [visible[i][1].z_index for i in inside_indices]
+        # (the last shape of the same z index is drawn on top)
+        for p in np.argsort(z_index, kind='stable')[::-1]:
+            index, shape = visible[inside_indices[p]]
+            if shape._hit(coord):
+                return index
+        return None
 
     def _inside_3d(self, ray_position: np.ndarray, ray_direction: np.ndarray):
-        """Determines if any shape is intersected by a ray by looking inside triangle
-        meshes. Looks only at displayed shapes.
+        """Determines if any shape is intersected by a ray (its face, if
+        filled and planar, or its edge). Looks only at displayed shapes.
 
         Parameters
         ----------
@@ -1999,67 +1905,40 @@ class ShapeList:
             Index of shape if any that is at the coordinates. Returns `None`
             if no shape is found.
         intersection_point : Optional[np.ndarray]
-            The point where the ray intersects the mesh face. If there was
-            no intersection, returns None.
+            The point where the ray intersects the shape. If there was no
+            intersection, returns None.
         """
-        triangles = self._mesh.vertices[self._mesh.displayed_triangles]
-        inside = line_in_triangles_3d(
-            line_point=ray_position,
-            line_direction=ray_direction,
-            triangles=triangles,
-        )
-        # intersected_shapes = self._mesh.displayed_triangles_index[inside, 0]
-        if not np.any(inside):
+        position = np.asarray(ray_position, dtype=float)
+        norm = np.linalg.norm(ray_direction)
+        if norm == 0:
             return None, None
-
-        intersection_points = self._triangle_intersection(
-            triangle_indices=inside,
-            ray_position=ray_position,
-            ray_direction=ray_direction,
-        )
-        start_to_intersection = intersection_points - ray_position
-        distances = np.linalg.norm(start_to_intersection, axis=1)
-        closest_shape_index = np.argmin(distances)
-        shape = self._mesh.displayed_triangles_to_shape_index[inside][
-            closest_shape_index
-        ]
-        intersection = intersection_points[closest_shape_index]
-        return shape, intersection
-
-    def _triangle_intersection(
-        self,
-        triangle_indices: np.ndarray,
-        ray_position: np.ndarray,
-        ray_direction: np.ndarray,
-    ) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.floating]]:
-        """Find the intersection of a ray with specified triangles.
-
-        Parameters
-        ----------
-        triangle_indices : np.ndarray
-            (n,) array of shape indices to find the intersection with the ray. The indices should
-            correspond with self._mesh.displayed_triangles.
-        ray_position : np.ndarray
-            (3,) array with the coordinate of the starting point of the ray in layer coordinates.
-            Only provide the 3 displayed dimensions.
-        ray_direction : np.ndarray
-            (3,) array of the normal direction of the ray in layer coordinates.
-            Only provide the 3 displayed dimensions.
-
-        Returns
-        -------
-        intersection_points : np.ndarray
-            (n x 3) array of the intersection of the ray with each of the specified shapes in layer coordinates.
-            Only the 3 displayed dimensions are provided.
-        """
-        triangles = self._mesh.vertices[self._mesh.displayed_triangles]
-        intersected_triangles = triangles[triangle_indices]
-        intersection_points = intersect_line_with_triangles(
-            line_point=ray_position,
-            line_direction=ray_direction,
-            triangles=intersected_triangles,
-        )
-        return intersection_points
+        direction = np.asarray(ray_direction, dtype=float) / norm
+        lo, hi = self._bounding_boxes
+        if not len(lo):
+            return None, None
+        visible = self._visible_shapes
+        # (the boxes include half the edge width: see Shape._tube_radius)
+        grow = 0.5 * max(shape.edge_width for _, shape in visible)
+        lo, hi = lo - grow, hi + grow
+        # (the shapes whose boxes the ray goes through; along an axis it is
+        # parallel to, in the box or not)
+        step = np.where(direction == 0, 1e-300, direction)
+        with np.errstate(over='ignore'):
+            t0, t1 = (lo - position) / step, (hi - position) / step
+        enter = np.minimum(t0, t1).max(axis=1)
+        near = np.flatnonzero(enter <= np.maximum(t0, t1).min(axis=1))
+        best_t, best_index = np.inf, None
+        # (nearest box first: none further can be hit before the best hit)
+        for i in near[np.argsort(enter[near], kind='stable')]:
+            if enter[i] > best_t:
+                break
+            index, shape = visible[i]
+            t = shape._intersect_ray(position, direction)
+            if t is not None and t < best_t:
+                best_t, best_index = t, index
+        if best_index is None:
+            return None, None
+        return best_index, position + best_t * direction
 
     def to_masks(
         self, mask_shape=None, zoom_factor=1, offset=(0, 0)

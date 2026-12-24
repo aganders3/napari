@@ -110,179 +110,87 @@ def _fan_triangulation(
     return vertices, triangles  # pyrefly: ignore [bad-return]
 
 
-def triangles_intersect_box(
-    triangles, corners
-) -> np.ndarray[tuple[int], np.dtype[np.bool_]]:
-    """Determines which triangles intersect an axis aligned box.
-
-    Parameters
-    ----------
-    triangles : (N, 3, 2) array
-        Array of vertices of triangles to be tested
-    corners : (2, 2) array
-        Array specifying corners of a box
-
-    Returns
-    -------
-    intersects : (N,) array of bool
-        Array with `True` values for triangles intersecting the box
-    """
-
-    vertices_inside = triangle_vertices_inside_box(triangles, corners)
-    edge_intersects = triangle_edges_intersect_box(triangles, corners)
-
-    intersects = np.logical_or(vertices_inside, edge_intersects)
-
-    return intersects
+def outline_segments(
+    path: npt.NDArray, closed: bool
+) -> tuple[npt.NDArray, ...]:
+    """Start and end points of the segments of a path."""
+    if closed and len(path) > 2:
+        return path, np.roll(path, -1, axis=0)
+    return path[:-1], path[1:]
 
 
-def triangle_vertices_inside_box(triangles, corners):
-    """Determines which triangles have vertices inside an axis aligned box.
-
-    Parameters
-    ----------
-    triangles : (N, 3, 2) array
-        Array of vertices of triangles to be tested
-    corners : (2, 2) array
-        Array specifying corners of a box
-
-    Returns
-    -------
-    inside : (N,) array of bool
-        Array with `True` values for triangles with vertices inside the box
-    """
-    box = create_box(corners)[[0, 4]]
-
-    vertices_inside = np.empty(triangles.shape[:-1], dtype=bool)
-    for i in range(3):
-        # check if each triangle vertex is inside the box
-        below_top = np.all(box[1] >= triangles[:, i, :], axis=1)
-        above_bottom = np.all(triangles[:, i, :] >= box[0], axis=1)
-        vertices_inside[:, i] = np.logical_and(below_top, above_bottom)
-
-    inside = np.any(vertices_inside, axis=1)
-
-    return inside
+def point_segment_distance(point, a, b) -> npt.NDArray:
+    """Distance from a point to each segment a-b."""
+    e = b - a
+    ee = np.maximum(np.einsum('ij,ij->i', e, e), 1e-30)
+    t = np.clip(np.einsum('ij,ij->i', point - a, e) / ee, 0, 1)
+    return np.linalg.norm(point - a - t[:, None] * e, axis=1)
 
 
-def triangle_edges_intersect_box(
-    triangles: npt.NDArray, corners: npt.NDArray
-) -> npt.NDArray:
-    """Determines which triangles have edges that intersect the edges of an
-    axis aligned box.
-
-    Parameters
-    ----------
-    triangles : (N, 3, 2) array
-        Array of vertices of triangles to be tested
-    corners : (2, 2) array
-        Array specifying corners of a box
-
-    Returns
-    -------
-    intersects : (N,) array of bool
-        Array with `True` values for triangles with edges that intersect the
-        edges of the box.
-    """
-    box = create_box(corners)[[0, 2, 4, 6]]
-
-    all_intersects = np.zeros(len(triangles), dtype=bool)
-    for i in range(3):
-        # check if each triangle edge
-        p1 = triangles[:, i, :]
-        q1 = triangles[:, (i + 1) % 3, :]
-
-        for j in range(4):
-            # Check the four edges of the box
-            p2 = box[j]
-            q2 = box[(j + 1) % 4]
-
-            intersects = vectorized_lines_intersect(p1, q1, p2, q2)
-            all_intersects |= intersects
-
-    return all_intersects
-
-
-def vectorized_lines_intersect(
-    p1: npt.NDArray, q1: npt.NDArray, p2: npt.NDArray, q2: npt.NDArray
-) -> npt.NDArray:
-    """Determines if a set of N line segments intersects with a single line segment.
-
-    This implementation is vectorized to be fast for many segments. It uses
-    the 'orientation' method, which is a vectorized version of the algorithm
-    used elsewhere in this codebase, making it easier to review and maintain.
-
-    The algorithm is based on checking if the endpoints of each segment lie on
-    opposite sides of the other segment.
-
-    Parameters
-    ----------
-    p1 : (N, 2) array
-        Array of first points of N line segments.
-    q1 : (N, 2) array
-        Array of second points of N line segments.
-    p2 : (2,) array
-        First point of the single line segment.
-    q2 : (2,) array
-        Second point of the single line segment.
-
-    Returns
-    -------
-    intersects : (N,) array of bool
-        Array with `True` values for line segments in the set that intersect
-        the single line segment.
-    """
-    # Determine four orientations
-    o1 = _triangulate_py.vectorized_orientation(p1, q1, p2)
-    o2 = _triangulate_py.vectorized_orientation(p1, q1, q2)
-    o3 = _triangulate_py.vectorized_orientation(p2, q2, p1)
-    o4 = _triangulate_py.vectorized_orientation(p2, q2, q1)
-
-    # Test general case
-    intersects = (o1 != o2) & (o3 != o4)
-
-    # Test special cases
-    # p1, q1 and p2 are collinear and p2 lies on segment p1q1
-    intersects |= (o1 == 0) & on_segment(p1, p2, q1)
-
-    # p1, q1 and q2 are collinear and q2 lies on segment p1q1
-    intersects |= (o2 == 0) & on_segment(p1, q2, q1)
-
-    # p2, q2 and p1 are collinear and p1 lies on segment p2q2
-    intersects |= (o3 == 0) & on_segment(p2, p1, q2)
-
-    # p2, q2 and q1 are collinear and q1 lies on segment p2q2
-    intersects |= (o4 == 0) & on_segment(p2, q1, q2)
-
-    return intersects
-
-
-def on_segment(p: npt.NDArray, q: npt.NDArray, r: npt.NDArray) -> npt.NDArray:
-    """Check if point(s) q are on the segment(s) from p to r.
-
-    This function is vectorized and assumes that the points are already
-    known to be collinear.
-
-    Parameters
-    ----------
-    p : (..., 2) array
-        Array of first points of segments.
-    q : (..., 2) array
-        Array of points to check.
-    r : (..., 2) array
-        Array of second points of segments.
-
-    Returns
-    -------
-    on : (...) array of bool
-        Array of booleans with `True` if q is on pr.
-    """
-    return (
-        (q[..., 0] <= np.maximum(p[..., 0], r[..., 0]))
-        & (q[..., 0] >= np.minimum(p[..., 0], r[..., 0]))
-        & (q[..., 1] <= np.maximum(p[..., 1], r[..., 1]))
-        & (q[..., 1] >= np.minimum(p[..., 1], r[..., 1]))
+def ray_segment_distance(position, direction, a, b):
+    """Distance from a ray to each segment a-b, and the ray parameter of
+    the closest point (direction: unit vector)."""
+    e = b - a
+    w0 = position - a
+    ee = np.einsum('ij,ij->i', e, e)
+    re = e @ direction
+    den = ee - re * re
+    s = np.where(
+        den > 1e-12 * np.maximum(ee, 1e-30),
+        (np.einsum('ij,ij->i', e, w0) - re * (w0 @ direction))
+        / np.where(den > 0, den, 1),
+        0.0,
     )
+    s = np.clip(s, 0, 1)
+    q = a + s[:, None] * e
+    t = (q - position) @ direction
+    d = np.linalg.norm(position + t[:, None] * direction - q, axis=1)
+    return d, t
+
+
+def point_in_outline(point, a, b) -> bool:
+    """Even-odd test of a 2D point against the edges a-b of a polygon."""
+    ay, by = a[:, 1], b[:, 1]
+    y = point[1]
+    crosses = (ay > y) != (by > y)
+    if not crosses.any():
+        return False
+    a, b = a[crosses], b[crosses]
+    x = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
+    return bool(np.count_nonzero(x > point[0]) % 2)
+
+
+def path_plane(path) -> tuple[npt.NDArray, npt.NDArray] | None:
+    """(point, unit normal) of the plane of a 3D path, or None if it is not
+    planar (or degenerate)."""
+    path = np.asarray(path, dtype=float)
+    if len(path) < 3:
+        return None
+    center = path.mean(axis=0)
+    _, sv, vt = np.linalg.svd(path - center, full_matrices=False)
+    if sv[1] <= 1e-9 * max(sv[0], 1e-30):
+        return None  # collinear
+    if sv[2] > 1e-5 * sv[0]:
+        return None
+    return center, vt[2]
+
+
+def segments_cross_box(a, b, lo, hi) -> bool:
+    """Whether any of the 2D segments a-b crosses the box lo-hi."""
+    # (Liang-Barsky clipping of all the segments at once)
+    d = b - a
+    t0 = np.zeros(len(a))
+    t1 = np.ones(len(a))
+    ok = np.ones(len(a), dtype=bool)
+    for k in range(2):
+        for p, q in ((-d[:, k], a[:, k] - lo[k]), (d[:, k], hi[k] - a[:, k])):
+            par = p == 0
+            ok &= ~(par & (q < 0))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                r = np.where(par, 0.0, q / np.where(par, 1, p))
+            t0 = np.where(~par & (p < 0), np.maximum(t0, r), t0)
+            t1 = np.where(~par & (p > 0), np.minimum(t1, r), t1)
+    return bool(np.any(ok & (t0 <= t1)))
 
 
 def is_collinear(points: npt.NDArray) -> bool:

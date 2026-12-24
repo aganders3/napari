@@ -5,12 +5,14 @@ import typing
 import numpy as np
 from superqt.utils import qdebounced
 
+from napari._vispy.layers._shapes_bricks import ShapesBricksLayer
 from napari._vispy.layers.base import VispyBaseLayer
 from napari._vispy.utils.gl import BLENDING_MODES
 from napari._vispy.utils.text import _has_visible_text, update_text
 from napari._vispy.visuals.shapes import ShapesVisual
 from napari.settings import get_settings
 from napari.utils.events import disconnect_events
+from napari.utils.shapes_renderer import ShapesRenderer
 
 if typing.TYPE_CHECKING:
     from napari._vispy.utils.qt_font import FontInfo
@@ -24,6 +26,8 @@ class VispyShapesLayer(VispyBaseLayer):
 
     def __init__(self, layer: Shapes, font_info: FontInfo) -> None:
         node = ShapesVisual(font_info=font_info)
+        self._renderer = None  # (the one drawing the shapes)
+        self._bricks = ShapesBricksLayer(layer, node)
         super().__init__(layer, node, font_info=font_info)
 
         self._on_highlight_change_debounc = qdebounced(
@@ -44,26 +48,38 @@ class VispyShapesLayer(VispyBaseLayer):
         self._on_data_change()
 
     def _on_data_change(self) -> None:
-        faces = self.layer._data_view._mesh.displayed_triangles
-        colors = self.layer._data_view._mesh.displayed_triangles_colors
-        vertices = self.layer._data_view._mesh.vertices
+        renderer = get_settings().experimental.shapes_renderer
+        if renderer != self._renderer:
+            # (the other renderer's visuals: cleared once, when switching)
+            if renderer == ShapesRenderer.mesh:
+                self._bricks.clear()
+            else:
+                self._set_mesh_data(clear=True)
+            self._renderer = renderer
+        if renderer == ShapesRenderer.mesh:
+            self._set_mesh_data()
+        else:
+            self._bricks.update()
+        # Call to update order of translation values with new dims:
+        self._on_matrix_change()
+        self._update_text(update_node=False)
+        self.node.update()
 
-        has_faces = (
-            vertices is not None and len(vertices) > 0 and len(faces) > 0
-        )
-
-        # Note that the indices of the vertices need to be reversed to
-        # go from numpy style to xyz
-        if vertices is not None:
-            vertices = vertices[:, ::-1]
-
-        if not has_faces:
+    def _set_mesh_data(self, *, clear: bool = False) -> None:
+        mesh = self.layer._data_view._mesh
+        has_faces = not clear and len(mesh.displayed_triangles) > 0
+        if has_faces:
+            # Reverse NumPy axis order for Vispy.
+            vertices = mesh.vertices[:, ::-1]
+            faces = mesh.displayed_triangles
+            colors = mesh.displayed_triangles_colors
+        else:
             vertices = np.zeros((3, self.layer._slice_input.ndisplay))
             faces = np.array([[0, 1, 2]])
             colors = np.array([[0, 0, 0, 0]])
 
         if (
-            self.layer.nshapes
+            has_faces
             and self.layer._slice_input.ndisplay == 3
             and self.layer.ndim == 2
         ):
@@ -74,10 +90,10 @@ class VispyShapesLayer(VispyBaseLayer):
         )
         self.node.shape_faces.visible = has_faces
 
-        # Call to update order of translation values with new dims:
-        self._on_matrix_change()
-        self._update_text(update_node=False)
-        self.node.update()
+    def _on_visible_change(self) -> None:
+        super()._on_visible_change()
+        if not self.layer.visible:
+            self._bricks._was_visible = False
 
     def _on_highlight_change(self) -> None:
         if len(self.layer.selected_data) > 1000:
@@ -95,22 +111,19 @@ class VispyShapesLayer(VispyBaseLayer):
             settings.appearance.highlight.highlight_color  # pyrefly: ignore [bad-assignment]
         )
 
-        # Compute the vertices and faces of any shape outlines
-        vertices, faces = self.layer._outline_shapes()
-
-        has_outline = (
-            vertices is not None and len(vertices) > 0 and len(faces) > 0  # pyrefly: ignore [bad-argument-type]
-        )
-
-        if not has_outline:
-            vertices = np.zeros((3, self.layer._slice_input.ndisplay))
-            faces = np.array([[0, 1, 2]])
-
-        self.node.shape_highlights.set_data(
-            vertices=vertices,
-            faces=faces,
-            color=self.layer._highlight_color,
-        )
+        # Outlines of the selected and hovered shapes
+        paths = self.layer._outline_shapes()
+        has_outline = bool(paths)
+        if has_outline:
+            lengths = np.array([len(p) for p in paths])
+            connect = np.ones(int(lengths.sum()), dtype=bool)
+            connect[np.cumsum(lengths) - 1] = False
+            self.node.shape_highlights.set_data(
+                pos=np.concatenate(paths),
+                connect=connect,
+                color=self.layer._highlight_color,
+                width=self.layer._highlight_width,
+            )
         self.node.shape_highlights.visible = has_outline
 
         # Compute the location and properties of the vertices and box that

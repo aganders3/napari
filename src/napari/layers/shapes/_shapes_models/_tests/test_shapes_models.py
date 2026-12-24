@@ -397,6 +397,19 @@ def test_polygon_orthogonal_transform_moves_mesh(method, arg):
     _assert_same_mesh_region(shape, Polygon(shape.data))
 
 
+@pytest.mark.parametrize(
+    ('method', 'arg'),
+    [('rotate', 15), ('flip', 0), ('flip', 1), ('scale', [2, 0.5])],
+)
+def test_polygon_transform_moves_outline(method, arg):
+    """Transforms move the outline like the data."""
+    shape = Polygon(POLYGON_WITH_HOLE)
+    getattr(shape, method)(arg)
+    npt.assert_allclose(
+        shape._edge_path, Polygon(shape.data)._edge_path, atol=1e-4
+    )
+
+
 def test_flip_with_center():
     data = np.array([[0, 0], [4, 0], [4, 2]])
     shape = Polygon(data)

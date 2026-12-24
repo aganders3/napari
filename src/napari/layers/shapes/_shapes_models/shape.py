@@ -15,8 +15,13 @@ from napari.layers.shapes._shapes_utils import (
     _save_failed_triangulation,
     find_planar_axis,
     is_collinear,
+    outline_segments,
+    path_plane,
     path_to_indices,
+    point_in_outline,
+    point_segment_distance,
     poly_to_indices,
+    ray_segment_distance,
     triangulate_edge,
     triangulate_face,
     triangulate_face_and_edges,
@@ -28,6 +33,8 @@ from napari.layers.shapes.shape_types import (
     CoordinateArray,
     TriangleArray,
 )
+from napari.settings import get_settings
+from napari.utils.shapes_renderer import ShapesRenderer
 from napari.utils.triangulation_backend import TriangulationBackend
 
 try:
@@ -44,6 +51,12 @@ except ImportError:
 
 
 TRIANGULATION_BACKEND = TriangulationBackend.pure_python
+
+
+def _meshes_enabled() -> bool:
+    """Whether shapes are triangulated (only the mesh renderer needs it)."""
+    renderer = get_settings().experimental.shapes_renderer
+    return renderer == ShapesRenderer.mesh
 
 
 def _is_orthogonal(transform: npt.NDArray) -> bool:
@@ -121,6 +134,10 @@ class Shape(ABC):
         Tx3 array of vertex indices that form the triangles for the shape edge
     _filled : bool
         Flag if array is filled or not.
+    _edge_path : np.ndarray
+        Nx(ndisplay) array of the vertices of the outline of the shape, as
+        drawn (e.g. sampled along an ellipse or a spline). The face of a
+        filled shape is the inside of its outline (even-odd rule).
     """
 
     slice_key: np.ndarray[tuple[Literal[2], int], np.dtype[np.int64]]
@@ -149,6 +166,9 @@ class Shape(ABC):
             (0, self.ndisplay), dtype=np.float32
         )
         self._edge_triangles: TriangleArray = np.empty((0, 3), dtype=np.uint32)  # pyrefly: ignore [bad-assignment]
+        self._edge_path: CoordinateArray = np.empty(
+            (0, self.ndisplay), dtype=np.float32
+        )
         self._box: BoxArray = np.empty((9, 2), dtype=np.float32)
 
         self._closed = False
@@ -246,6 +266,11 @@ class Shape(ABC):
             [-0.5 * self.edge_width],
             [0.5 * self.edge_width],
         ]
+
+    @property
+    def _data_range(self) -> np.ndarray:
+        """(2, D) array: the exact range of the data along each dim."""
+        return self._bounding_box
 
     @property
     def dims_not_displayed(self):
@@ -646,24 +671,97 @@ class Shape(ABC):
     ) -> tuple[CoordinateArray, CoordinateArray, TriangleArray]:
         return bermuda.triangulate_path_edge(data, closed=closed)  # pyrefly: ignore[missing-attribute]
 
-    def _all_triangles(
-        self,
-    ) -> np.ndarray[tuple[int, Literal[3], int], np.dtype[np.floating]]:
-        """Return all triangles for the shape
+    def _outline_points(self, data: CoordinateArray) -> CoordinateArray:
+        """The outline of the shape from its vertices in some dims (data:
+        (N, D))."""
+        return data
 
-        Returns
-        -------
-        np.ndarray
-            Nx3xD array of vertex coordinates that form the triangles for the shape
-        """
-        return np.vstack(
-            [
-                self._face_vertices[self._face_triangles],
-                (self._edge_vertices + self.edge_width * self._edge_offsets)[
-                    self._edge_triangles
-                ],
-            ]
+    def _cached(self, key, compute):
+        """compute(), cached until the shape changes."""
+        cache = self.__dict__.setdefault('_derived', {})
+        if key not in cache:
+            cache[key] = compute()
+        return cache[key]
+
+    def _outline_in(self, dims) -> CoordinateArray:
+        """The outline of the shape in dims (any number of them, in order;
+        cached until the shape changes)."""
+        dims = tuple(int(d) for d in dims)
+        return self._cached(
+            ('outline', dims),
+            lambda: np.asarray(
+                self._outline_points(self.data[:, list(dims)]), dtype=float
+            ),
         )
+
+    def _set_outline(
+        self,
+        data: CoordinateArray,
+        *,
+        face: bool = False,
+        face_mesh: tuple[CoordinateArray, TriangleArray] | None = None,
+    ) -> None:
+        """Store the outline and build meshes only for the mesh renderer.
+
+        face: triangulate the face; or face_mesh: its (vertices, triangles).
+        """
+        self._edge_path = np.asarray(data)
+        if _meshes_enabled():
+            self._set_meshes(data, closed=self._closed, face=face)
+            if face_mesh is not None:
+                self._face_vertices, self._face_triangles = face_mesh
+        else:
+            self._set_empty_edge()
+            self._set_empty_face()
+
+    def _hit(self, coord: npt.NDArray) -> bool:
+        """Whether a displayed 2D point is on the shape (its face if it is
+        filled, or its edge)."""
+        path = self._edge_path
+        if len(path) < 2:
+            return False
+        coord = np.asarray(coord, dtype=float)
+        a, b = outline_segments(path, self._closed)
+        if self._filled and self._closed and point_in_outline(coord, a, b):
+            return True
+        hw = 0.5 * self.edge_width
+        return bool(np.any(point_segment_distance(coord, a, b) <= hw))
+
+    @property
+    def _tube_radius(self) -> float:
+        """The radius of the edges drawn in 3D: the mesh renderer draws them
+        twice as wide as the edge width."""
+        return self.edge_width * (1.0 if _meshes_enabled() else 0.5)
+
+    def _intersect_ray(
+        self, position: npt.NDArray, direction: npt.NDArray
+    ) -> float | None:
+        """Ray parameter (along the unit direction) of the first point of
+        the displayed 3D shape hit by the ray, or None."""
+        path = np.asarray(self._edge_path, dtype=float)
+        if len(path) < 2:
+            return None
+        a, b = outline_segments(path, self._closed)
+        best = None
+        plane = None
+        if self._filled and self._closed:
+            plane = self._cached('displayed_plane', lambda: path_plane(path))
+        if plane is not None:
+            point, normal = plane
+            dn = direction @ normal
+            if abs(dn) > 1e-12:
+                t = (point - position) @ normal / dn
+                hit = position + t * direction
+                # in the plane: drop its most normal axis
+                keep = np.delete(np.arange(3), np.argmax(np.abs(normal)))
+                if point_in_outline(hit[keep], a[:, keep], b[:, keep]):
+                    best = t
+        d, t = ray_segment_distance(position, direction, a, b)
+        on = d <= self._tube_radius
+        if on.any():
+            t_edge = float(t[on].min())
+            best = t_edge if best is None else min(best, t_edge)
+        return best
 
     def transform(self, transform: npt.NDArray) -> None:
         """Performs a linear transform on the shape
@@ -678,13 +776,18 @@ class Shape(ABC):
             self._data[:, self.dims_displayed] @ transform.T
         )
         self._face_vertices = self._face_vertices @ transform.T
+        # (an affine transform of the outline is the outline of the
+        # transformed shape)
+        self._edge_path = (self._edge_path @ transform.T).astype(
+            self._edge_path.dtype
+        )
         self.__dict__.pop('data_displayed', None)  # clear cache
         if _is_orthogonal(transform):
             # Rotations and reflections preserve lengths and angles, so the
             # edge triangulation stays valid and only needs to be moved.
             self._edge_vertices = self._edge_vertices @ transform.T
             self._edge_offsets = self._edge_offsets @ transform.T
-        else:
+        elif _meshes_enabled():
             # Other transforms change the angles between segments, so the
             # edge joins need to be recomputed.
             points = self.data_displayed
@@ -715,6 +818,9 @@ class Shape(ABC):
 
         self._face_vertices = self._face_vertices + shift
         self._edge_vertices = self._edge_vertices + shift
+        self._edge_path = (self._edge_path + shift).astype(
+            self._edge_path.dtype
+        )
         self._box = self._box + shift
         self._data[:, self.dims_displayed] = self.data_displayed + shift
         self._bounding_box[:, self.dims_displayed] = (
@@ -885,6 +991,7 @@ class Shape(ABC):
         return self.data[:, plane]
 
     def _clean_cache(self) -> None:
+        self.__dict__.pop('_derived', None)
         if 'dims_displayed' in self.__dict__:
             del self.__dict__['dims_displayed']
         if 'data_displayed' in self.__dict__:

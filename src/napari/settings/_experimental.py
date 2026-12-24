@@ -8,6 +8,7 @@ from napari.utils.colormap_backend import (
     set_backend as set_colormap_backend,
 )
 from napari.utils.events import Event
+from napari.utils.shapes_renderer import ShapesRenderer
 from napari.utils.triangulation_backend import (
     TriangulationBackend,
     set_backend as set_triangulation_backend,
@@ -83,6 +84,18 @@ class ExperimentalSettings(EventedSettings):
         validation_alias=AliasChoices(
             'triangulation_backend', 'napari_triangulation_backend'
         ),
+    )
+    shapes_renderer: ShapesRenderer = Field(
+        ShapesRenderer.mesh,
+        title='Shapes layer renderer',
+        description=(
+            'Use triangulated meshes or the experimental GPU outline renderer. '
+            'Existing layers switch immediately.'
+        ),
+        validation_alias=AliasChoices(
+            'shapes_renderer', 'napari_shapes_renderer'
+        ),
+        json_schema_extra={'requires_restart': False},
     )
     colormap_backend: ColormapBackend = Field(
         ColormapBackend.fastest_available,

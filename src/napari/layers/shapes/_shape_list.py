@@ -718,22 +718,10 @@ class ShapeList:
         self, displayed_indices: IndexArray
     ) -> None:
         """Update the displayed vertices to shape index mapping."""
-        if (
-            self.displayed_vertices_to_shape_num.shape[0]
-            != self.displayed_vertices.shape[0]
-        ):
-            self.displayed_vertices_to_shape_num = np.full(
-                self.displayed_vertices.shape[0], -1, dtype=IndexDtype
-            )
-        shift_idx = 0
-        for i in displayed_indices:
-            begin = self._vertices_index[i]
-            end = self._vertices_index[i + 1]
-            elem_num = end - begin
-            self.displayed_vertices_to_shape_num[
-                shift_idx : shift_idx + elem_num
-            ] = i
-            shift_idx += elem_num
+        self.displayed_vertices_to_shape_num = np.repeat(
+            displayed_indices.astype(IndexDtype),
+            np.diff(self._vertices_index)[displayed_indices],
+        )
 
     def _slice_match(self):
         """The (lower, upper) ends of the shapes along the dims not
@@ -743,7 +731,11 @@ class ShapeList:
         bricks renderer draws it wherever it is: halfway, in both slices.
         """
         slice_key = np.asarray(self.slice_key)
-        if _meshes_enabled():
+        if slice_key.shape[-1] == 0:
+            # (all the dims are displayed, and so are all the shapes)
+            keys = np.zeros((len(self.shapes), 2, 0))
+            near = np.ones(keys.shape, dtype=bool)
+        elif _meshes_enabled():
             keys = self.slice_keys
             near = np.abs(keys - slice_key) < 0.5
         else:
@@ -1504,8 +1496,10 @@ class ShapeList:
         edge_width : float
             thickness of lines and edges.
         """
-        self.shapes[index].edge_width = edge_width
-        self._update_mesh_vertices(index, edge=True)
+        shape = self.shapes[index]
+        shape.edge_width = edge_width
+        if shape.edge_vertices_count:
+            self._update_mesh_vertices(index, edge=True)
 
     @_batch_dec
     def update_edge_color(

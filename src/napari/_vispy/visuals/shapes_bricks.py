@@ -27,8 +27,11 @@ from vispy.visuals import Visual
 from vispy.visuals.filters import Alpha
 from vispy.visuals.filters.clipping_planes import PlanesClipper
 
+from napari._vispy.utils.gl import get_max_texture_sizes
+from napari._vispy.visuals import _shapes_bricks_lod as lod
 from napari._vispy.visuals._shapes_bricks_shader import (
     FRAGMENT_SHADER,
+    MID_PAIR,
     SHAPE_TEXELS,
     VERTEX_SHADER,
 )
@@ -41,8 +44,12 @@ _EDGES = 8  # (stacks) edges per brick, in each plane
 _MAX_BRICKS = 1 << 21
 _THREADS = min(8, os.cpu_count() or 1)  # building the bricks
 _PER_THREAD = 25000  # points, at least, per thread of building
-# texels of data (indices are float32: exact up to 2**24)
-_MAX_TEXELS = (1 << 24) - _TEX_WIDTH
+# texels of data: 16384 rows (1 GiB), the most that many GPUs allow. Indices
+# are float32, exact up to 2**24: the lists of bricks are at pairs of texels,
+# counted from the middle, and their segments at most _FAR before them.
+_MAX_TEXELS = _TEX_WIDTH << 14
+_FAR = (1 << 24) - 4 * _TEX_WIDTH
+_FILL = 0.8  # of them, at most, as estimated
 # stacks of planes: planes per brick along the stack; the shapes of one
 # plane (a brick of one plane, or a slab thinner than the planes' spacing)
 # composited in their order, front to back, without sorting
@@ -51,6 +58,8 @@ _STACK_PLANES = 2
 # much of the margin, beyond the half width), so that a brick seldom lists
 # the shapes of the planes of its neighbours
 _STACK_MARGIN = 0.25
+_MOST_EDITS = 256  # builds whose coverage is kept, to recolor the averages
+_LOD = True  # draw averages where a pixel is larger than a brick
 
 
 # Vispy supplies outward-facing triangles for a cube centered at zero.
@@ -173,6 +182,11 @@ def _brick_ijk(index, n):
     return np.column_stack(np.unravel_index(index, n[::-1])[::-1])
 
 
+def _region(rect):
+    """The bricks of rect (lo, hi: inclusive), as slices along z, y, x."""
+    return tuple(slice(i, j + 1) for i, j in zip(*rect, strict=True))[::-1]
+
+
 def _to_3d(sh, ks, pts):
     """(N, 2) points in the planes of shapes ks (one each, or one for all)
     -> (N, 3)."""
@@ -267,12 +281,14 @@ def make_grid(
         area = float(np.prod(np.maximum(hi3[o2] - lo3[o2], 1e-3 * size)))
         per_plane = max(len(v3) / len(u), 1.0)
         across = float(
-            np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 16, b0)
+            np.clip(np.sqrt(area * _EDGES / per_plane), b0 / 64, b0)
         )
-    # (less in narrow bricks, as each lists all the edges within it; at least
-    # the widest stroke: see the ownership of strokes in the fragment shader)
+    # (less in narrow bricks, at most a quarter of them, as each lists all the
+    # edges within it; at least the widest stroke: see the ownership of
+    # strokes in the fragment shader)
     margin = max(
-        0.125 * max(across, 0.5 * b0), 2.0 * float(np.max(hw, initial=0.0))
+        min(0.25 * across, 0.125 * max(across, 0.5 * b0)),
+        2.0 * float(np.max(hw, initial=0.0)),
     )
     rmax = float(np.max(hw, initial=0.0)) + margin
     g0 = lo3 - pad - rmax - 1e-6 * size
@@ -315,6 +331,7 @@ def make_grid(
         'b': b,
         'n': n,
         'margin': margin,
+        'margin0': margin,  # (as built: see _margin_left)
         'kmargin': _STACK_MARGIN * margin,
         'stack': None if stack is None else stack[0],
         'planes': planes,
@@ -406,8 +423,10 @@ def build_bricks(shapes, grid, rect=None):
     v3 = _to_3d(shapes, sid, verts)
 
     # --- edges (stroked; fill-only bridge pairs cancel) -> bricks nearby:
-    # within reach of the brick, exactly along one axis (of the stack, else
-    # its thinnest), and across it, from its center less half its diagonal
+    # within reach of the brick. In a plane across the bricks (a stack), the
+    # reference point is in the brick, and so are the edges between it and
+    # any point there. Else it may be outside: within reach exactly along
+    # the thinnest axis, and across it, from the center less half the diagonal
     e = np.flatnonzero(kind > 1.5)
     a3, b3 = v3[e], v3[nxt[e]]
     ks = grid.get('stack')
@@ -415,33 +434,31 @@ def build_bricks(shapes, grid, rect=None):
     o2 = [i for i in range(3) if i != k]
     # (candidates: the bricks whose box, grown by that, meets the edge)
     grow = np.repeat(reach[sid[e]][:, None], 3, axis=1)
-    grow[:, o2] += 0.5 * float(np.linalg.norm(b[o2]))
-    # (a stack: along it, less far)
-    if ks is not None:
+    if ks is None:
+        grow[:, o2] += 0.5 * float(np.linalg.norm(b[o2]))
+    else:
+        # (along the stack, less far)
         reach_s = (hw + grid['kmargin'])[sid[e]]
         grow[:, ks] = np.minimum(grow[:, ks], reach_s)
     grow += 1e-7 * float(np.max(n * b))
     item, ijk = _edge_bricks(a3, b3, grow, g0, b, rlo, rhi, o2[0])
-    cen = g0 + (ijk + 0.5) * b
-    ai, bi = a3[item], b3[item]
-    dk = np.maximum(
-        np.maximum(
-            np.minimum(ai[:, k], bi[:, k]) - (cen[:, k] + 0.5 * b[k]),
-            (cen[:, k] - 0.5 * b[k]) - np.maximum(ai[:, k], bi[:, k]),
-        ),
-        0.0,
-    )
-    dx = np.maximum(
-        point_segment_distance(cen[:, o2], ai[:, o2], bi[:, o2])
-        - 0.5 * float(np.linalg.norm(b[o2])),
-        0.0,
-    )
-    ok = dk**2 + dx**2 <= reach[sid[e]][item] ** 2
-    if ks is not None:
-        # (the planes of a stack are along its axis: the edge's, exactly)
-        cen_s = cen[:, ks]
-        ok &= np.abs(ai[:, ks] - cen_s) <= 0.5 * b[ks] + reach_s[item]
-    item, ijk = item[ok], ijk[ok]
+    if ks is None:
+        cen = g0 + (ijk + 0.5) * b
+        ai, bi = a3[item], b3[item]
+        dk = np.maximum(
+            np.maximum(
+                np.minimum(ai[:, k], bi[:, k]) - (cen[:, k] + 0.5 * b[k]),
+                (cen[:, k] - 0.5 * b[k]) - np.maximum(ai[:, k], bi[:, k]),
+            ),
+            0.0,
+        )
+        dx = np.maximum(
+            point_segment_distance(cen[:, o2], ai[:, o2], bi[:, o2])
+            - 0.5 * float(np.linalg.norm(b[o2])),
+            0.0,
+        )
+        ok = dk**2 + dx**2 <= reach[sid[e]][item] ** 2
+        item, ijk = item[ok], ijk[ok]
     brick_e = _brick_index(ijk, n)
     pe = e[item]
 
@@ -514,10 +531,13 @@ def build_bricks(shapes, grid, rect=None):
     )
     key = seg_ent + dist / (1.0001 * dist.max(initial=0.0) + 1e-300)
     segs = segs[np.argsort(key, kind='stable')]
-    return {
+    out = {
         'segs': segs,
         'ent': (ent_brick, ids[ent_local], inside, first_seg, cnt, ref3),
     }
+    if 'fill' in shapes:
+        out['cover'] = lod.coverage(shapes, grid, out, ent_local)
+    return out
 
 
 def _boxes(points, lengths):
@@ -553,7 +573,9 @@ def _gather(planes):
         cols['edge'].append(
             np.asarray(data['edge_color'], np.float32).reshape(-1, 4)
         )
-        paths += [np.asarray(q, np.float64).reshape(-1, 2) for q in ps]
+        paths += [
+            q if q.dtype == np.float64 else q.astype(np.float64) for q in ps
+        ]
         sources += data['sources']
         order += list(data['order'])
     if not paths:
@@ -621,26 +643,30 @@ def _estimate_texels(sh, outlines, grid):
     b, hw = grid['b'], sh['hw']
     reach = hw + grid['margin']
     k = grid['stack']
-    if k is None:
-        k = int(np.argmin(b))
-    o2 = [i for i in range(3) if i != k]
-    rho = reach + 0.5 * float(np.linalg.norm(b[o2]))
-    box = (wh[:, 0] + 2 * rho) * (wh[:, 1] + 2 * rho)
-    if grid['stack'] is not None:
+    if k is not None:
+        # (an edge meets the grown bricks of an area: the square of their
+        # side, and that side times the edge's extent along both axes)
+        o2 = [i for i in range(3) if i != k]
+        side = float(np.sqrt(np.prod(b[o2]))) + 2 * reach
         # (in the bricks of neighbouring planes too, if any)
         deep = 1.0
         if grid['n'][k] > 1:
             deep += 2.0 * np.minimum(hw + grid['kmargin'], reach) / b[k]
         unit = float(np.prod(b[o2])) / deep
-        around = 2 * rho * per
-        end = np.pi * rho**2
+        around = 4 / np.pi * side * per
+        end = side**2
         inner = wh.prod(1)
+        box = (wh[:, 0] + side) * (wh[:, 1] + side)
     else:
+        k = int(np.argmin(b))
+        o2 = [i for i in range(3) if i != k]
+        rho = reach + 0.5 * float(np.linalg.norm(b[o2]))
         unit = float(np.prod(b))
         around = np.pi * rho**2 * per
         end = 4 / 3 * np.pi * rho**3
         thick = (np.abs(np.cross(sh['ux'], sh['uy'])) * b).sum(1)
         inner = wh.prod(1) * thick
+        box = (wh[:, 0] + 2 * rho) * (wh[:, 1] + 2 * rho)
         box = box * np.maximum(2 * rho, thick)
     segs = around + lengths * end
     ents = np.minimum(around + end + np.where(sh['closed'], inner, 0.0), box)
@@ -684,8 +710,11 @@ def _dirty_boxes(old, sh, changed, moved, margin, tol):
     return np.vstack(boxes)
 
 
+_PER_SHAPE = ('o', 'ux', 'uy', 'closed', 'hw', 'fill', 'edge')
+
+
 def _subset(sh, ks):
-    out = {k: sh[k][ks] for k in ('o', 'ux', 'uy', 'closed', 'hw')}
+    out = {k: sh[k][ks] for k in _PER_SHAPE}
     out['paths'] = [sh['paths'][k] for k in ks]
     out['ids'] = ks
     return out
@@ -750,6 +779,11 @@ class ShapesBricksVisual(Visual):
         self._d = np.zeros((0, 4), np.float32)
         self._bricks = np.zeros((0, 4), np.float32)
         self._tex = self._tex_bricks = self._tex_coarse = None
+        self._leaves = self._tex_lod = None
+        # what covers the bricks: (coverage, region) of each build, in order
+        # (None: too many)
+        self._covers = []
+        self._dead = None  # which rows are of deleted shapes (None: none)
         self._slab = None
         self._flat_view = False
         p['u_slab_range'] = (0.0, 0.0)
@@ -804,10 +838,53 @@ class ShapesBricksVisual(Visual):
     def _clear_bricks(self):
         self._grid = None
         self._d = self._bricks = np.empty((0, 4), np.float32)
-        for tex in (self._tex, self._tex_bricks, self._tex_coarse):
+        for tex in (
+            self._tex,
+            self._tex_bricks,
+            self._tex_coarse,
+            self._tex_lod,
+        ):
             if tex is not None:
                 tex.delete()
         self._tex = self._tex_bricks = self._tex_coarse = None
+        self._leaves = self._tex_lod = None
+        self._covers, self._dead = [], None
+
+    def _with_deleted(self, sh):
+        """sh with the rows of the deleted shapes kept, but transparent (so
+        that the lists of the bricks stay right), and which those are; None:
+        too much changed."""
+        old, dead = self._sh, self._dead
+        if old is None:
+            return None
+        m = len(old['paths'])
+        rows = np.arange(m) if dead is None else np.flatnonzero(~dead)
+        n = len(sh['paths'])
+        if n < len(rows):
+            row_of = {id(old['sources'][k]): k for k in rows.tolist()}
+            rows = np.array([row_of.get(id(s), -1) for s in sh['sources']])
+            if rows[0] < 0 or np.any(np.diff(rows) <= 0) or 2 * n < m:
+                return None
+        elif n > len(rows) + 1:
+            return None
+        elif dead is None:
+            return sh, None
+        # (at most one new shape, on top)
+        rows = np.append(rows, np.arange(m, m + n - len(rows)))
+        total = max(m, int(rows[-1]) + 1)
+        dead = np.ones(total, bool)
+        dead[rows] = False
+        out = {}
+        for k in _PER_SHAPE:
+            out[k] = np.empty((total, *sh[k].shape[1:]), sh[k].dtype)
+            out[k][:m] = old[k]
+            out[k][rows] = sh[k]
+        out['fill'][dead, 3] = out['edge'][dead, 3] = 0
+        for k in ('paths', 'sources'):
+            out[k] = [*old[k], *[None] * (total - m)]
+            for row, value in zip(rows.tolist(), sh[k], strict=True):
+                out[k][row] = value
+        return out, dead
 
     def _set_shapes(self, sh):
         self._end_move()
@@ -816,7 +893,10 @@ class ShapesBricksVisual(Visual):
             self._clear_bricks()
             self.update()
             return
-        if not self._try_incremental(sh):
+        kept = self._with_deleted(sh)
+        if kept is not None and self._try_incremental(kept[0]):
+            self._dead = kept[1]
+        else:
             self._full(sh)
         self.update()
 
@@ -827,6 +907,12 @@ class ShapesBricksVisual(Visual):
         old = self._sh
         if sh is None or old is None or not self._flat_view:
             return False
+        latest = sh
+        if self._dead is not None:
+            kept = self._with_deleted(sh)
+            if kept is None or not np.array_equal(kept[1], self._dead):
+                return False
+            sh = kept[0]
         n = len(old['paths'])
         if len(sh['paths']) != n:
             return False
@@ -869,7 +955,7 @@ class ShapesBricksVisual(Visual):
                 self._flag(self._move['ids'], 0.0)
             self._flag(ids, 1.0)
         self.shared_program['u_move'] = (*d3, 1.0)
-        self._move = {'ids': ids, 'latest': sh}
+        self._move = {'ids': ids, 'latest': latest}
         if self._settle_timer is None:
             from vispy import app
 
@@ -906,6 +992,8 @@ class ShapesBricksVisual(Visual):
         n_s = len(sh['paths'])
         stack = _stack(sh)
         cap = n_s + max(64, n_s // 4)
+        gpu_rows = get_max_texture_sizes()[0] or 1 << 14
+        most = min(_MAX_TEXELS, gpu_rows * _TEX_WIDTH)
 
         def texels(outs):
             lists = sum(len(o['segs']) + 2 * len(o['ent'][0]) for o in outs)
@@ -919,23 +1007,30 @@ class ShapesBricksVisual(Visual):
             grid = make_grid(v3, sh['hw'], stack=stack, coarsen=coarsen)
             if coarsen < levels[-1]:
                 lists = _estimate_texels(sh, outlines, grid)
-                if (SHAPE_TEXELS * cap + lists) * 1.5 > _MAX_TEXELS:
+                if SHAPE_TEXELS * cap + lists > _FILL * most:
                     continue
             chunks = _build_all(sh, grid, v3)
             need = texels([o for o, _ in chunks])
-            if need * 1.5 <= _MAX_TEXELS:
+            if need <= most - _TEX_WIDTH:
                 break
         n = grid['n']
         self._grid = grid
         self._sh = sh
+        self._dead = None
+        sh['reach'] = sh['hw'] + grid['margin']
         self._cap = cap
         self._top = SHAPE_TEXELS * self._cap
-        rows = -(-int(need * 1.5) // _TEX_WIDTH) + 1
+        # (room for the lists of edited bricks)
+        room = min(int(need * 1.5) + _TEX_WIDTH, most)
+        rows = -(-room // _TEX_WIDTH)
         self._d = np.zeros((rows * _TEX_WIDTH, 4), np.float32)
         self._bricks = np.zeros((n[2] * n[1] * n[0], 4), np.float32)
+        self._leaves = self._tex_lod = None
+        self._covers = []
         self._write_shapes(np.arange(n_s), upload=False)
         for out, rect in chunks:
             self._append(out, rect, upload=False)
+        self._average(self._covers)
         self._tex = self._new_texture(
             'data', 'tex', self._d.reshape(rows, _TEX_WIDTH, 4)
         )
@@ -1020,9 +1115,23 @@ class ShapesBricksVisual(Visual):
         segs = out['segs']
         ent_brick, ent_shape, inside, pos, cnt, ref = out['ent']
         n_e = len(ent_brick)
-        o_seg = self._top
-        o_ent = o_seg + len(segs)
-        end = o_ent + 2 * n_e
+        # the bricks, in groups: the segments of all, then their entries (from
+        # an even texel), at most _FAR after them: (bricks, first texels)
+        first = np.flatnonzero(np.diff(ent_brick, prepend=-1) != 0)
+        n_ent = np.append(first, n_e)
+        n_seg = np.append((np.cumsum(cnt) - cnt)[first], len(segs))
+        size = n_seg + 2 * n_ent
+        groups = []
+        start, end = 0, self._top
+        while start < len(first):
+            stop = np.searchsorted(size, size[start] + _FAR, 'right') - 1
+            stop = max(int(stop), start + 1)
+            o_seg = end
+            o_ent = o_seg + int(n_seg[stop] - n_seg[start])
+            o_ent += o_ent % 2
+            end = o_ent + 2 * int(n_ent[stop] - n_ent[start])
+            groups.append((start, stop, o_seg, o_ent))
+            start = stop
         if end > len(self._d):
             return False
         n = self._grid['n']
@@ -1049,15 +1158,7 @@ class ShapesBricksVisual(Visual):
                 inside[order],
             )
             pos, cnt, ref, off = pos[order], cnt[order], ref[order], off[order]
-        d = self._d
-        d[o_seg:o_ent] = segs
-        ent = d[o_ent:end].reshape(n_e, 2, 4)
-        ent[:, 0, 0] = np.where(inside, -(ent_shape + 1), ent_shape + 1)
-        ent[:, 0, 1] = pos + o_seg
-        ent[:, 0, 2] = cnt
-        ent[:, 0, 3] = off
-        ent[:, 1, :3] = ref
-        ent[:, 1, 3] = 0
+        mirror = np.zeros(n_e)
         if k is not None and n_e:
             # Mirror each coplanar run when traversing the list backwards
             # so reversing the plane order preserves the coplanar z-order.
@@ -1066,28 +1167,82 @@ class ShapesBricksVisual(Visual):
             )
             starts = np.flatnonzero(np.r_[True, boundaries])
             ends = np.r_[starts[1:], n_e]
-            ent[:, 1, 3] = np.repeat(
+            mirror = np.repeat(
                 starts + ends - 1, ends - starts
             ) - 2 * np.arange(n_e)
-        self._top = end
         # the bricks of rect: their new lists (or none)
-        region = tuple(slice(i, j + 1) for i, j in zip(*rect, strict=True))[
-            ::-1
-        ]
+        region = _region(rect)
         self._bricks.reshape(*n[::-1], 4)[region] = (0, 0, -1e30, 1e30)
+        if self._covers is not None:
+            self._covers.append((out.get('cover'), region))
+            if len(self._covers) > _MOST_EDITS:
+                self._covers = None
+        for start, stop, o_seg, o_ent in groups:
+            si = slice(n_seg[start], n_seg[stop])
+            ei = slice(n_ent[start], n_ent[stop])
+            self._d[o_seg : o_seg + si.stop - si.start] = segs[si]
+            n_g = ei.stop - ei.start
+            ent = self._d[o_ent : o_ent + 2 * n_g].reshape(n_g, 2, 4)
+            shape = ent_shape[ei] + 1
+            ent[:, 0, 0] = np.where(inside[ei], -shape, shape)
+            # (from the entry back to its segments)
+            back = o_ent - o_seg + si.start
+            ent[:, 0, 1] = back + 2 * np.arange(n_g) - pos[ei]
+            ent[:, 0, 2] = cnt[ei]
+            ent[:, 0, 3] = off[ei]
+            ent[:, 1, :3] = ref[ei]
+            ent[:, 1, 3] = mirror[ei]
+            pair = o_ent // 2 - ei.start - MID_PAIR
+            self._bricks[ent_brick[first[start:stop]], 0] = (
+                first[start:stop] + pair
+            )
         if n_e:
-            run = np.flatnonzero(np.diff(ent_brick, prepend=-1) != 0)
-            counts = np.diff(np.append(run, n_e))
-            self._bricks[ent_brick[run], 0] = o_ent + 2 * run
-            self._bricks[ent_brick[run], 1] = counts
+            at = ent_brick[first]
+            self._bricks[at, 1] = np.diff(n_ent)
             if k is not None:
-                self._bricks[ent_brick[run], 2] = np.minimum.reduceat(off, run)
-                self._bricks[ent_brick[run], 3] = np.maximum.reduceat(off, run)
-        if upload and end > o_seg:
-            self._upload(o_seg, end)
+                self._bricks[at, 2] = np.minimum.reduceat(off, first)
+                self._bricks[at, 3] = np.maximum.reduceat(off, first)
+        if upload and end > self._top:
+            self._upload(self._top, end)
+        self._top = end
         return True
 
+    def _average(self, covers):
+        """Set the averages of the bricks that covers (in order; None: of
+        all) are of."""
+        sh = self._sh
+        if covers is None:
+            v3 = _aabb(sh, np.arange(len(sh['paths'])))[1]
+            self._covers = covers = [
+                (out.get('cover'), _region(rect))
+                for out, rect in _build_all(sh, self._grid, v3)
+            ]
+        if self._leaves is None:
+            self._leaves = np.zeros((*self._grid['n'][::-1], 7), np.float32)
+
+        def average(cover):
+            return lod.brick_averages(
+                cover[0], sh['fill'], sh['edge'], sh['hw']
+            )
+
+        with ThreadPoolExecutor(_THREADS) as pool:
+            for (_, region), (at, values) in zip(
+                covers, pool.map(average, covers), strict=True
+            ):
+                self._leaves[region] = 0
+                self._leaves.reshape(-1, 7)[at] = values
+
+    def _upload_lod(self):
+        texels = _rows(
+            lod.pyramid(self._leaves).reshape(-1, 4), width=_TEX_WIDTH
+        )
+        if self._tex_lod is None:
+            self._tex_lod = self._new_texture('lod', 'lod', texels)
+        else:
+            self._tex_lod.set_data(texels)
+
     def _upload_coarse(self):
+        self._upload_lod()
         n = self._grid['n']
         nc = -(-n // 4)
         occ = np.zeros((nc[2] * 4, nc[1] * 4, nc[0] * 4), np.float32)
@@ -1114,10 +1269,10 @@ class ShapesBricksVisual(Visual):
             return False
         grid = self._grid
         tol = 1e-9 * float(np.max(grid['n'] * grid['b']))
-        # (moved to another plane, or a new width or closedness)
+        widened = sh['hw'][:m] != old['hw'][:m]
+        # (moved to another plane, or a new closedness)
         moved = (
             (sh['closed'][:m] != old['closed'][:m])
-            | (sh['hw'][:m] != old['hw'][:m])
             | np.any(np.abs(sh['o'][:m] - old['o'][:m]) > tol, axis=1)
             | np.any(np.abs(sh['ux'][:m] - old['ux'][:m]) > 1e-12, axis=1)
             | np.any(np.abs(sh['uy'][:m] - old['uy'][:m]) > 1e-12, axis=1)
@@ -1126,6 +1281,14 @@ class ShapesBricksVisual(Visual):
             [sh['sources'][k] is not old['sources'][k] for k in range(m)],
             bool,
         )
+        margin = grid['margin']
+        if widened.any():
+            margin = self._margin_left(sh, m)
+            if margin is None:
+                # (their lists reach too little)
+                moved |= widened
+                widened[:] = False
+                margin = grid['margin']
         changed = np.flatnonzero(edited | moved).tolist()
         if n > m:
             changed.append(m)
@@ -1135,9 +1298,10 @@ class ShapesBricksVisual(Visual):
         if changed:
             aabb[changed] = _aabb(sh, changed)[0]
         sh['aabb'] = aabb
+        sh['reach'] = np.append(old['reach'], sh['hw'][m:] + margin)
         # (the grid stays: strokes within the margin, shapes in the grid,
         # a stack stays one)
-        if float(sh['hw'].max(initial=0.0)) * 2.0 > grid['margin'] + 1e-12:
+        if float(sh['hw'].max(initial=0.0)) * 2.0 > margin + 1e-12:
             return False
         k = grid['stack']
         if changed and k is not None:
@@ -1148,7 +1312,7 @@ class ShapesBricksVisual(Visual):
                 return False
         self.shared_program['u_hw_max'] = float(sh['hw'].max(initial=0.0))
         g0, b, nb = grid['g0'], grid['b'], grid['n']
-        reach = sh['hw'] + grid['margin']
+        reach = sh['hw'] + margin
         if changed:
             box = sh['aabb'][changed]
             r = reach[changed][:, None]
@@ -1161,13 +1325,24 @@ class ShapesBricksVisual(Visual):
             | np.any(sh['edge'][:m] != old['edge'][:m], axis=1)
         )
         self._sh = sh
+        if widened.any():
+            grid['margin'] = margin
+            self.shared_program['u_margin'] = float(margin)
+            wide = np.flatnonzero(widened)
+            tab = self._shape_table()
+            tab[wide, 0, 3] += sh['hw'][wide] - old['hw'][wide]
+            tab[wide, 1, 3] = sh['hw'][wide]
+            recolor = np.union1d(recolor, wide)
         if not changed:
             if len(recolor):
                 self._write_colors(recolor)
                 self._upload_shapes(recolor)
+                self._recolor_lod(recolor)
             self.last_edit = ('incremental', 0)
             return True
         dirty = np.union1d(changed, recolor)
+        if len(recolor):
+            self._recolor_lod(recolor)
         boxes = _dirty_boxes(old, sh, changed, moved, grid['margin'], tol)
         if not len(boxes):
             self._write_shapes(dirty)
@@ -1186,6 +1361,9 @@ class ShapesBricksVisual(Visual):
         self._write_shapes(dirty)
         if not self._append(out, (lo, hi)):
             return False  # (no room: rebuilt)
+        sh['reach'] = np.minimum(sh['reach'], sh['hw'] + margin)
+        sh['reach'][changed] = sh['hw'][changed] + margin
+        self._average([(out.get('cover'), _region((lo, hi)))])
         # (the rows of the bricks of rect)
         first, last = int(_brick_index(lo, nb)), int(_brick_index(hi, nb))
         w = min(len(self._bricks), _TEX_WIDTH)
@@ -1196,9 +1374,46 @@ class ShapesBricksVisual(Visual):
         self.last_edit = ('incremental', int(np.prod(hi - lo + 1)))
         return True
 
+    def _recolor_lod(self, ks):
+        """The averages of the bricks around shapes ks, in new colors or
+        widths: all of them, from what covers them, if the shapes are many."""
+        if len(ks) > 64:
+            self._average(self._covers)
+            self._upload_lod()
+            return
+        sh, grid = self._sh, self._grid
+        g0, b, n = grid['g0'], grid['b'], grid['n']
+        box = sh['aabb'][ks]
+        r = float(sh['hw'][ks].max()) + grid['margin']
+        lo = np.floor((box[:, :3].min(0) - r - g0) / b).astype(np.int64)
+        hi = np.floor((box[:, 3:].max(0) + r - g0) / b).astype(np.int64)
+        lo, hi = np.maximum(lo, 0), np.minimum(hi, n - 1)
+        if 16 * np.prod(hi - lo + 1) > np.prod(n):
+            self._average(self._covers)
+        else:
+            near = _subset(sh, _near(sh, grid, lo, hi))
+            out = build_bricks(near, grid, (lo, hi))
+            self._average([(out.get('cover'), _region((lo, hi)))])
+        self._upload_lod()
+
+    def _margin_left(self, sh, m):
+        """The margin that the lists of the m first shapes have beyond their
+        new half widths (at most as built), or None (too little)."""
+        grid = self._grid
+        hw, k = sh['hw'], grid['stack']
+        left = float((self._sh['reach'] - hw[:m]).min())
+        if k is not None and grid['n'][k] > 1 and left < grid['margin']:
+            # (along a stack, the lists reach less far)
+            return None
+        left = min(left, grid['margin0'])
+        return left if 2.0 * float(hw.max()) <= left else None
+
     @property
     def n_shapes(self):
-        return 0 if self._sh is None else len(self._sh['paths'])
+        if self._sh is None:
+            return 0
+        n = len(self._sh['paths'])
+        return n if self._dead is None else n - int(self._dead.sum())
 
     def _prepare_transforms(self, view) -> None:
         pass
@@ -1278,6 +1493,9 @@ class ShapesBricksVisual(Visual):
         dz = 0.5 * (1.0 - a_fb[2]) if a_fb[2] < 0.5 else -0.5 * (1.0 + a_fb[2])
         p['u_dz'] = float(dz) or 0.5
         p['u_one_plane'] = self._one_plane_in_slab()
+        # (no averages of a slice, as they include the shapes around it, nor
+        # during a drag, as they include the dragged shapes)
+        p['u_use_lod'] = _LOD and self._slab is None and self._move is None
         p['u_slab'] = self._slab is not None
         if self._slab is not None:
             s_lo, s_hi, fade = self._slab

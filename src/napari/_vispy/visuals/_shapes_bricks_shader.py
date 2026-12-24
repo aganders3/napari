@@ -1,6 +1,10 @@
 """GLSL for the brick grid proxy box and its per-fragment ray marcher."""
 
+from napari._vispy.visuals._shapes_bricks_lod import LOD_FACTOR
+
 SHAPE_TEXELS = 6  # bounding ball, stroke metadata, plane axes, colors
+# Lists of bricks: at pairs of texels, counted from this one (as float32)
+MID_PAIR = 1 << 24
 
 VERTEX_SHADER = """
 uniform vec3 u_lo;
@@ -15,6 +19,9 @@ void main() {
 
 FRAGMENT_SHADER = (
     f'#define SHAPE_TEXELS {float(SHAPE_TEXELS)}\n'
+    f'#define MID_PAIR {float(MID_PAIR)}\n'
+    f'#define LOD_FACTOR {float(LOD_FACTOR)}\n'
+    f'#define LOD_STEP {float(LOD_FACTOR) ** 0.5}\n'
     r"""
 uniform sampler2D u_data;
 uniform float u_tex_width;
@@ -40,6 +47,13 @@ uniform sampler2D u_coarse;
 uniform float u_coarse_width;
 uniform vec2 u_coarse_inv;
 uniform vec3 u_nc;
+// the tree of averages (see _shapes_bricks_lod.py): all its levels, 2 texels
+// per node; they fade in where a pixel is about a brick wide, and are drawn in
+// bricks with more than LOD_CROWD shapes
+uniform sampler2D u_lod;
+uniform float u_lod_width;
+uniform vec2 u_lod_inv;
+uniform bool u_use_lod;
 // Whether only a slab (along z) is drawn, and its anchor-relative limits.
 uniform bool u_slab;
 uniform vec2 u_slab_range;
@@ -58,12 +72,19 @@ uniform bool u_one_plane;
 uniform mat4 u_vis_to_clip;
 
 const int MAX_K = 16;
+const float LOD_CROWD = 1024.0;
+// The bricks per pixel where the averages start to show, and where only they do.
+const float LOD_FROM = 0.35;
+const float LOD_FULL = 0.7;
+// Shapes thinner than a pixel are drawn wider than they are, so the averages
+// cover more than the areas too (1.0: just the areas).
+const float LOD_BOOST = 1.5;
 
 // u_data: shapes (6 texels: bounding ball (center from grid origin, radius);
 // moving, fill alpha, edge alpha, half width; x axis, closed; y axis, -; fill; edge),
 // segments (ax, ay, bx, by, in the shape's plane, from the entry's reference
 // point), entries (2 texels: +-(shape + 1) (negative: the reference point is
-// inside), first segment, segments, plane offset; the reference point (the
+// inside), texels back to its first segment, segments, plane offset; the reference point (the
 // brick center projected onto the plane), from the brick center;
 // relative index of the entry mirrored within its coplanar group)
 vec2 texel_uv(float i, float width, vec2 inv_size) {
@@ -77,6 +98,22 @@ vec4 fetch(float i) {
     return texture2D(u_data, texel_uv(i, u_tex_width, u_tex_inv));
 }
 
+// A texel of u_data as (column, row), and the one i after it: exact for up to
+// 2**24 texels between them, wherever they are.
+vec4 fetch_from(vec2 at, float i) {
+    float col = at.x + i;
+    float row = floor(col * u_tex_inv.x);
+    return texture2D(u_data,
+                     (vec2(col - row * u_tex_width, at.y + row) + 0.5) * u_tex_inv);
+}
+
+// The first entry of a brick: from its pair of texels (from the middle one).
+vec2 list_start(float pair) {
+    float half_width = 0.5 * u_tex_width;
+    float row = floor(pair / half_width);
+    return vec2(2.0 * (pair - row * half_width), row + MID_PAIR / half_width);
+}
+
 // Each brick and coarse block occupies one texel.
 vec4 fetch_brick(float i) {
     return texture2D(u_bricks, texel_uv(i, u_bricks_width, u_bricks_inv));
@@ -84,6 +121,35 @@ vec4 fetch_brick(float i) {
 
 float fetch_block(float i) {
     return texture2D(u_coarse, texel_uv(i, u_coarse_width, u_coarse_inv)).x;
+}
+
+// The average of node c (of the level with nodes w bricks wide), and how much
+// of the light through all of it along each axis gets past.
+void fetch_node(vec3 c, float w, out vec3 color, out vec3 clear) {
+    float first = 0.0;
+    for (float v = 1.0; v < w; v *= LOD_FACTOR) {
+        vec3 m = ceil(u_n / v);
+        first += m.x * m.y * m.z;
+    }
+    vec3 m = ceil(u_n / w);
+    float i = 2.0 * (first + (c.z * m.y + c.y) * m.x + c.x);
+    color = texture2D(u_lod, texel_uv(i, u_lod_width, u_lod_inv)).rgb;
+    clear = 1.0 - texture2D(u_lod, texel_uv(i + 1.0, u_lod_width, u_lod_inv)).rgb;
+}
+
+// Composite node c behind acc; crossed: the bricks the ray crosses in it, along
+// each axis. Returns its opacity.
+float add_node(vec3 c, float w, vec3 crossed, inout vec4 acc) {
+    vec3 rgb;
+    vec3 clear;
+    fetch_node(c, w, rgb, clear);
+    clear = pow(max(clear, vec3(1e-6)), vec3(LOD_BOOST));
+    // (as a part of the node that is in the grid)
+    vec3 part = crossed / (min((c + 1.0) * w, u_n) - c * w);
+    vec3 past = pow(max(1.0 - u_opacity * (1.0 - clear), vec3(1e-6)), part);
+    float a = 1.0 - past.x * past.y * past.z;
+    acc += (1.0 - acc.a) * a * vec4(rgb, 1.0);
+    return a;
 }
 
 vec3 from_fb(vec3 d) {
@@ -232,12 +298,45 @@ void main() {
             cblk = blk;
             coarse_n = fetch_block((blk.z * u_nc.y + blk.y) * u_nc.x + blk.x);
         }
-        if (coarse_n < 0.5 && u_move.w < 0.5) {
-            vec3 b_lo = blk * 4.0;
-            vec3 b_hi = b_lo + 4.0;
+        // the level to draw: nodes (w bricks wide) about as wide as a pixel
+        // (0: the shapes; fade: how much of the average of the brick to mix in)
+        float w = 0.0;
+        float fade = 0.0;
+        vec4 bk = vec4(0.0);
+        if (u_use_lod) {
+            float ratio = px_at(t_in) / max(u_b.x, max(u_b.y, u_b.z));
+            fade = smoothstep(LOD_FROM, LOD_FULL, ratio);
+            if (ratio >= LOD_FULL) {
+                w = 1.0;
+                float most = max(u_n.x, max(u_n.y, u_n.z));
+                for (int l = 0; l < 24; l++) {
+                    if (w * LOD_STEP > ratio || w >= most) break;
+                    w *= LOD_FACTOR;
+                }
+            }
+        }
+        bool skip = coarse_n < 0.5 && u_move.w < 0.5 && w <= 4.0;
+        if (!skip && w == 0.0) {
+            bk = fetch_brick((c.z * u_n.y + c.y) * u_n.x + c.x);
+            if (u_use_lod && bk.y > LOD_CROWD) w = 1.0;
+        }
+        if (skip || w > 0.0) {
+            if (skip) w = 4.0;
+            blk = floor(c / w);
+            vec3 b_lo = blk * w;
+            vec3 b_hi = b_lo + w;
             vec3 face = mix(b_lo, b_hi, max(st, 0.0));
             vec3 te = (face - o) * st * inv;
             float t_exit = min(min(te.x, te.y), te.z);
+            if (!skip) {
+                float t_end = min(t_exit, t1);
+                float t_mid = 0.5 * (t_in + t_end);
+                if (t_end > t_in && !clipped(ro + t_mid * rd)) {
+                    float a = add_node(blk, w, abs(d) * (t_end - t_in), acc);
+                    if (a > 1e-4) t_hit = min(t_hit, t_mid);
+                    if (acc.a > 0.998) break;
+                }
+            }
             if (t_exit >= t1) break;
             vec3 q = clamp(floor(o + t_exit * d), b_lo, b_hi - 1.0);
             if (te.x <= te.y && te.x <= te.z) {
@@ -254,10 +353,10 @@ void main() {
             continue;
         }
         float t_out = min(min(tm.x, tm.y), min(tm.z, t1));
-        vec4 bk = fetch_brick((c.z * u_n.y + c.y) * u_n.x + c.x);
         // the brick center, from the anchor
         vec3 bc = (c + 0.5 - u_ca - u_fa) * u_b;
         int nk = 0;
+        vec4 before = acc;
         float cnt = floor(bk.y + 0.5);
         if (u_stack.w > 0.5 && cnt > 0.0) {
             // (a stack: the ray too far from the planes of the brick)
@@ -286,6 +385,7 @@ void main() {
                 pass_origin = ro - u_move.xyz;
                 entry_count = floor(pass_brick.y + 0.5);
             }
+            vec2 list = list_start(pass_brick.x);
             // (a slab along the stack: only the run of entries of its
             // planes, sorted by plane, found by binary searches)
             float e0 = 0.0;
@@ -298,11 +398,11 @@ void main() {
                     if (l0 >= h0 && l1 >= h1) break;
                     if (l0 < h0) {
                         float m = floor(0.5 * (l0 + h0));
-                        if (fetch(pass_brick.x + 2.0 * m).w < zr.x) l0 = m + 1.0; else h0 = m;
+                        if (fetch_from(list, 2.0 * m).w < zr.x) l0 = m + 1.0; else h0 = m;
                     }
                     if (l1 < h1) {
                         float m = floor(0.5 * (l1 + h1));
-                        if (fetch(pass_brick.x + 2.0 * m).w <= zr.y) l1 = m + 1.0; else h1 = m;
+                        if (fetch_from(list, 2.0 * m).w <= zr.y) l1 = m + 1.0; else h1 = m;
                     }
                 }
                 e0 = l0;
@@ -313,9 +413,9 @@ void main() {
             for (int e = 0; e < 65536; e++) {
                 if (float(e) >= entry_count || opaque) break;
                 float slot = reverse_planes ? entry_count - 1.0 - float(e) : float(e);
-                float ei = pass_brick.x + 2.0 * (e0 + slot);
-                if (reverse_planes) ei += 2.0 * fetch(ei + 1.0).w;
-                vec4 ent = fetch(ei);
+                float ei = 2.0 * (e0 + slot);
+                if (reverse_planes) ei += 2.0 * fetch_from(list, ei + 1.0).w;
+                vec4 ent = fetch_from(list, ei);
                 float shape = floor(abs(ent.x) + 0.5) - 1.0;
                 float sh = SHAPE_TEXELS * shape;
                 // (the ray past the bounding ball of the shape: skip it)
@@ -329,7 +429,7 @@ void main() {
                 if ((pass == 0) != (s0.x > 0.5)) continue;
                 vec4 s1 = fetch(sh + 2.0);
                 vec3 UY = fetch(sh + 3.0).xyz;
-                vec3 R = pass_center + fetch(ei + 1.0).xyz;
+                vec3 R = pass_center + fetch_from(list, ei + 1.0).xyz;
                 vec3 UX = s1.xyz;
                 vec3 N = u_stack.w > 0.5 ? u_stack.xyz : cross(UX, UY);
                 float hw0 = s0.w;
@@ -383,8 +483,7 @@ void main() {
                 float dray2 = 1e30;
                 float stroke_t = 0.0;
                 bool stroke_at_plane = false;
-                // (as it is: adding 0.5 would round it to another texel from 2**23)
-                float seg0 = ent.y;
+                float seg0 = ei - ent.y;
                 // Segments beyond rq can neither cross the fill query nor
                 // meet the stroke radius along the ray interval.
                 float rq = do_fill ? length(p) + 0.5 * pxs : 0.0;
@@ -415,10 +514,10 @@ void main() {
                     if (float(k) >= n_seg) break;
                     vec4 edges[4];
                     float i0 = seg0 + float(k);
-                    edges[0] = fetch(i0);
-                    edges[1] = fetch(i0 + 1.0);
-                    edges[2] = fetch(i0 + 2.0);
-                    edges[3] = fetch(i0 + 3.0);
+                    edges[0] = fetch_from(list, i0);
+                    edges[1] = fetch_from(list, i0 + 1.0);
+                    edges[2] = fetch_from(list, i0 + 2.0);
+                    edges[3] = fetch_from(list, i0 + 3.0);
                     vec2 e0 = edges[0].zw - edges[0].xy;
                     vec2 cn = edges[0].xy + clamp(-dot(edges[0].xy, e0)
                         / max(dot(e0, e0), 1e-30), 0.0, 1.0) * e0;
@@ -553,6 +652,14 @@ void main() {
             acc.rgb += (1.0 - acc.a) * col[i].rgb;
             acc.a += (1.0 - acc.a) * col[i].a;
             t_hit = min(t_hit, tk[i]);
+        }
+        if (fade > 0.0) {
+            float t_mid = 0.5 * (t_in + t_out);
+            if (!clipped(ro + t_mid * rd)) {
+                float a = add_node(c, 1.0, abs(d) * (t_out - t_in), before);
+                if (a > 1e-4) t_hit = min(t_hit, t_mid);
+            }
+            acc = mix(acc, before, fade);
         }
         if (acc.a > 0.998 || t_out >= t1) break;
         if (tm.x <= tm.y && tm.x <= tm.z) {

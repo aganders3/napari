@@ -40,6 +40,8 @@ class ShapesBricksLayer:
         self.node = node
         self._slab_window: _SlabWindow | None = None
         self._was_visible = False
+        # (2D layers: the outlines last shown, and those in x, y)
+        self._outlines_2d: tuple[list, list] = ([], [])
 
     def update(self) -> None:
         """Upload outlines and update the slice.
@@ -154,25 +156,44 @@ class ShapesBricksLayer:
         """Upload the displayed outlines of a 2D layer."""
         self._slab_window = None
         data_view = self.layer._data_view
-        indices = [
-            i
-            for i in data_view._z_order
-            if len(data_view._displayed)
-            and data_view._displayed[i]
-            and len(data_view.shapes[i]._edge_path) > 1
-        ]
+        shapes = data_view.shapes
+        # (all the shapes of a 2D layer are displayed)
+        indices = np.asarray(data_view._z_order).tolist()
+        sources = [shapes[i]._edge_path for i in indices]
+        if min(map(len, sources), default=2) < 2:
+            keep = [k for k, path in enumerate(sources) if len(path) > 1]
+            indices = [indices[k] for k in keep]
+            sources = [sources[k] for k in keep]
         bricks = self.node.shape_bricks
         bricks.set_slab(None, flat_view=self.layer._slice_input.ndisplay == 2)
         if indices:
             # (the plane z = 0; the outlines are (row, column))
-            sources = [data_view.shapes[i]._edge_path for i in indices]
-            outlines = [path[:, ::-1] for path in sources]
+            old_sources, old_outlines = self._outlines_2d
+            more = [None] * (len(sources) - len(old_sources))
+            old_sources, old_outlines = old_sources + more, old_outlines + more
+            if len(sources) < len(old_sources):
+                known = dict(
+                    zip(map(id, old_sources), old_outlines, strict=True)
+                )
+                old_outlines = [known.get(id(path)) for path in sources]
+                old_sources = [
+                    None if old is None else path
+                    for path, old in zip(sources, old_outlines, strict=True)
+                ]
+            outlines = [
+                old if path is source else path[:, ::-1].astype(np.float64)
+                for path, source, old in zip(
+                    sources, old_sources, old_outlines, strict=True
+                )
+            ]
+            self._outlines_2d = (sources, outlines)
             order, offsets = np.arange(len(indices)), np.zeros(len(indices))
             planes = self._plane_data(
                 2, order, indices, offsets, outlines, sources
             )
             bricks.set_planes([planes])
         else:
+            self._outlines_2d = ([], [])
             bricks.set_planes([])
         self.node.shape_edges.visible = False
 
@@ -240,7 +261,9 @@ class ShapesBricksLayer:
         if isinstance(orientation, int):
             # (drop the axis, without a matrix multiply)
             cols = (slice(1, None), slice(None, None, 2), slice(None, 2))
-            paths = [path[:, cols[orientation]] for path in outlines]
+            paths = outlines
+            if outlines[0].shape[1] == 3:
+                paths = [path[:, cols[orientation]] for path in outlines]
         else:
             paths = [
                 (path - matrix[:3, 3]) @ matrix[:3, :2] for path in outlines
@@ -298,6 +321,7 @@ class ShapesBricksLayer:
 
     def clear(self) -> None:
         self._slab_window = None
+        self._outlines_2d = ([], [])
         self.node.shape_bricks.set_planes([])
         self.node.shape_edges.visible = False
 

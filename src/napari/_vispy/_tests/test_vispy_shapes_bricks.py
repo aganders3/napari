@@ -6,7 +6,10 @@ import pytest
 from napari._tests.utils import skip_local_popups, skip_on_win_ci
 from napari._vispy.layers.shapes import VispyShapesLayer
 from napari._vispy.utils.qt_font import FontInfo
-from napari._vispy.visuals import shapes_bricks as sb
+from napari._vispy.visuals import (
+    _shapes_bricks_lod as lod,
+    shapes_bricks as sb,
+)
 from napari.components import Dims
 from napari.layers import Shapes
 from napari.layers.shapes._shapes_utils import point_in_outline
@@ -30,15 +33,20 @@ def _path_data(paths, *, fill=(1, 1, 1, 1), **extra):
     }
 
 
+def _first_entry(brick):
+    """The texel of the first entry of a brick."""
+    return 2 * (int(brick[0]) + sb.MID_PAIR)
+
+
 def _lists(v):
     """The (shape, inside, segments, ref) entries of every brick."""
     d, out = v._d, {}
     for bi in np.flatnonzero(v._bricks[:, 1] > 0):
-        first, cnt = int(v._bricks[bi, 0]), int(v._bricks[bi, 1])
+        first, cnt = _first_entry(v._bricks[bi]), int(v._bricks[bi, 1])
         entries = []
         for e in range(cnt):
             ent, ref = d[first + 2 * e], d[first + 2 * e + 1]
-            s0, n = int(ent[1]), int(ent[2])
+            s0, n = first + 2 * e - int(ent[1]), int(ent[2])
             segs = tuple(sorted(map(tuple, d[s0 : s0 + n].round(4))))
             entries.append(
                 (
@@ -453,18 +461,14 @@ def test_bricks_are_built_once_when_sized_down(monkeypatch):
 def _ordered_lists(v):
     """Each brick's entries: (shape, ref, its segments), wherever stored."""
     d, out = v._d, []
-    for off, cnt, _, _ in v._bricks:
-        ents = d[int(off) : int(off) + 2 * int(cnt)].reshape(-1, 2, 4)
-        out.append(
-            [
-                (
-                    e[0, 0],
-                    *e[1, :3],
-                    *d[int(e[0, 1]) : int(e[0, 1] + e[0, 2])].ravel(),
-                )
-                for e in ents
-            ]
-        )
+    for brick in v._bricks:
+        entries = []
+        for i in range(int(brick[1])):
+            at = _first_entry(brick) + 2 * i
+            (shape, back, cnt, _), ref = d[at], d[at + 1]
+            segs = d[at - int(back) : at - int(back) + int(cnt)]
+            entries.append((shape, *ref[:3], *segs.ravel()))
+        out.append(entries)
     return out
 
 
@@ -529,7 +533,8 @@ def test_stack_bricks_list_their_planes_sorted():
     reach = 0.5 * grid['b'][k] + 0.2 + grid['kmargin'] + 1e-6
     d, n = bricks._d, grid['n']
     for bi in np.flatnonzero(bricks._bricks[:, 1] > 0):
-        first, cnt = int(bricks._bricks[bi, 0]), int(bricks._bricks[bi, 1])
+        first = _first_entry(bricks._bricks[bi])
+        cnt = int(bricks._bricks[bi, 1])
         ent = d[first : first + 2 * cnt : 2]
         off, shape = ent[:, 3], np.abs(ent[:, 0]) - 1
         assert np.all(np.abs(off) <= reach)
@@ -938,8 +943,9 @@ def test_edges_through_brick_centers(make_napari_viewer, corners):
 
 @skip_on_win_ci
 @skip_local_popups
-def test_long_lists_are_read_exactly(make_napari_viewer):
-    """(float32: i + 0.5 is rounded to a whole number from 2**23)"""
+@pytest.mark.parametrize('far', [sb._FAR, 64], ids=['one group', 'groups'])
+def test_long_lists_are_read_exactly(make_napari_viewer, monkeypatch, far):
+    """(past 2**24, float32 only has the even numbers)"""
     get_settings().experimental.shapes_renderer = 'bricks'
     viewer = make_napari_viewer(show=True)
     viewer.window._qt_viewer.canvas.size = (200, 200)
@@ -956,10 +962,11 @@ def test_long_lists_are_read_exactly(make_napari_viewer):
     canvas = viewer.window._qt_viewer.canvas
     v = canvas.layer_to_visual[layer].node.shape_bricks
     # the same lists again, further on
-    rows = (1 << 23) // sb._TEX_WIDTH + 2
+    monkeypatch.setattr(sb, '_FAR', far)
+    rows = (1 << 24) // sb._TEX_WIDTH + 2
     data = np.zeros((rows * sb._TEX_WIDTH, 4), np.float32)
     data[: len(v._d)] = v._d
-    v._d, v._top = data, (1 << 23) + 1
+    v._d, v._top = data, (1 << 24) + 1
     lists = sb.build_bricks(sb._subset(v._sh, np.arange(1)), v._grid)
     rect = (np.zeros(3, np.int64), v._grid['n'] - 1)
     assert v._append(lists, rect, upload=False)
@@ -990,8 +997,9 @@ def test_flat_bricks_list_only_edges_near_them():
     far = sb.point_segment_distance(
         np.zeros(2), out['segs'][:, :2], out['segs'][:, 2:]
     )
-    reach = 0.5 + grid['margin'] + 0.52 * np.hypot(b[0], b[1])
-    assert far.max() <= reach
+    reach = 0.5 + grid['margin'] + 0.52 * b[:2]
+    assert far.max() <= np.hypot(*reach)
+    assert grid['margin'] <= max(0.25 * b[0], 1.0)
 
 
 def test_threads_share_crowded_layers(monkeypatch):
@@ -1052,3 +1060,130 @@ def test_renderer_switches_live():
     assert node.shape_faces.visible
     assert node.shape_bricks.n_shapes == 0
     assert len(layer._data_view._mesh.displayed_triangles) > 0
+
+
+@pytest.mark.parametrize('planes', ['stack', 'oblique'])
+def test_averages_follow_edits(planes):
+    """The averages after an edit and a recolor are those of a full build."""
+    rng = np.random.default_rng(0)
+    n = 60
+    ux, uy = np.tile([1.0, 0, 0], (n, 1)), np.tile([0, 1.0, 0], (n, 1))
+    if planes == 'oblique':
+        uy[::2] = [0, 0.6, 0.8]
+
+    def shapes(paths, fill):
+        return {
+            'o': np.zeros((n, 3)),
+            'ux': ux,
+            'uy': uy,
+            'closed': np.ones(n, bool),
+            'hw': np.full(n, 0.2),
+            'fill': fill,
+            'edge': np.tile(np.float32([1, 1, 1, 0.5]), (n, 1)),
+            'paths': paths,
+            'sources': paths,
+        }
+
+    square = np.array([[0, 0], [9, 0], [9, 9], [0, 9]], float)
+    paths = [square + c for c in rng.uniform(0, 90, (n, 2))]
+    fill = rng.uniform(size=(n, 4)).astype(np.float32)
+    visual = sb.ShapesBricksVisual()
+    visual._full(shapes(paths, fill))
+
+    paths = [*paths[:5], paths[5] + 2, *paths[6:]]
+    fill = fill.copy()
+    fill[9] = (1, 0, 0, 1)
+    assert visual._try_incremental(shapes(paths, fill))
+    fill = fill.copy()
+    fill[20] = (0, 1, 0, 1)
+    assert visual._try_incremental(shapes(paths, fill))
+    full = shapes(paths, fill)
+    full['aabb'] = sb._aabb(full, np.arange(n))[0]
+    out = sb.build_bricks(full, visual._grid)
+    at, values = lod.brick_averages(
+        out['cover'], full['fill'], full['edge'], full['hw']
+    )
+    expected = np.zeros_like(visual._leaves).reshape(-1, 7)
+    expected[at] = values
+    np.testing.assert_allclose(
+        visual._leaves.reshape(-1, 7), expected, atol=1e-5
+    )
+
+
+def test_averages_match_areas():
+    """A half covered brick, in a square with a square hole."""
+    outer = np.array([[0, 0], [90, 0], [90, 90], [0, 90], [0, 0]], float)
+    hole = np.array([[30, 30], [30, 60], [60, 60], [60, 30], [30, 30]], float)
+    sh = {
+        'o': np.zeros((1, 3)),
+        'ux': np.array([[1.0, 0, 0]]),
+        'uy': np.array([[0, 1.0, 0]]),
+        'closed': np.ones(1, bool),
+        'hw': np.zeros(1),
+        'fill': np.float32([[1, 0, 0, 1]]),
+        'edge': np.zeros((1, 4), np.float32),
+        'paths': [np.vstack([outer, hole])],
+    }
+    _, v3 = sb._aabb(sh, [0])
+    grid = sb.make_grid(v3, sh['hw'], stack=sb._stack(sh))
+    out = sb.build_bricks(sh, grid)
+    at, values = lod.brick_averages(
+        out['cover'], sh['fill'], sh['edge'], sh['hw']
+    )
+    area = values[:, 6].sum() * np.prod(grid['b'][:2])
+    np.testing.assert_allclose(area, 90**2 - 30**2, rtol=0.02)
+    # the same all the way up (the last node is the whole grid)
+    leaves = np.zeros((*grid['n'][::-1], 7), np.float32)
+    leaves.reshape(-1, 7)[at] = values
+    top = lod.pyramid(leaves)[-1]
+    assert top[1, 2] * np.prod((grid['n'] * grid['b'])[:2]) == pytest.approx(
+        area, rel=1e-3
+    )
+    np.testing.assert_allclose(top[0, :3], (1, 0, 0), atol=1e-5)
+
+
+def test_bulk_edits_keep_the_lists():
+    """Deleting shapes, and changing all the widths or colors, does not list
+    the edges again, and gives the averages of a full build."""
+    get_settings().experimental.shapes_renderer = 'bricks'
+    rng = np.random.default_rng(0)
+    paths = [_SQUARE[:, ::-1] + c for c in rng.uniform(0, 400, (200, 2))]
+    colors = rng.uniform(0.2, 1, (200, 4))
+    layer = Shapes(
+        paths, shape_type='polygon', edge_width=0.5, face_color=colors
+    )
+    vispy_layer = VispyShapesLayer(layer, FontInfo())
+    v = vispy_layer.node.shape_bricks
+
+    def check(n, dead, atol=1e-5):
+        assert v.last_edit[0] == 'incremental'
+        assert v.n_shapes == n
+        alpha = v._shape_table()[: n + dead, 1, 1:3]
+        assert np.sum(np.all(alpha == 0, axis=1)) == dead
+        averages = v._leaves.copy()
+        v._covers = None
+        v._average(v._covers)
+        np.testing.assert_allclose(v._leaves, averages, atol=atol)
+        # (a wider stroke reaches more bricks: about the same area in all)
+        np.testing.assert_allclose(
+            v._leaves[..., 3].sum(), averages[..., 3].sum(), rtol=0.01
+        )
+
+    layer.selected_data = {3, 50}
+    layer.remove_selected()
+    check(198, 2)
+    layer.edge_width = [1.0] * 198
+    layer.refresh()
+    check(198, 2, atol=0.1)
+    layer.face_color = colors[:198][::-1]
+    check(198, 2)
+    # (a shape added after a deletion is on top)
+    layer.add(paths[3] + 1, shape_type='polygon', edge_width=1)
+    check(199, 2)
+    assert not v._dead[-1]
+    assert v._sh['sources'][-1] is layer._data_view.shapes[-1]._edge_path
+    # most of them deleted: the lists are built again
+    layer.selected_data = set(range(150))
+    layer.remove_selected()
+    assert v.last_edit[0] == 'full'
+    assert v.n_shapes == 49

@@ -40,8 +40,6 @@ class ShapesBricksLayer:
         self.node = node
         self._slab_window: _SlabWindow | None = None
         self._was_visible = False
-        # (2D layers: the outlines last shown, and those in x, y)
-        self._outlines_2d: tuple[list, list] = ([], [])
 
     def update(self) -> None:
         """Upload outlines and update the slice.
@@ -168,32 +166,16 @@ class ShapesBricksLayer:
         bricks.set_slab(None, flat_view=self.layer._slice_input.ndisplay == 2)
         if indices:
             # (the plane z = 0; the outlines are (row, column))
-            old_sources, old_outlines = self._outlines_2d
-            more = [None] * (len(sources) - len(old_sources))
-            old_sources, old_outlines = old_sources + more, old_outlines + more
-            if len(sources) < len(old_sources):
-                known = dict(
-                    zip(map(id, old_sources), old_outlines, strict=True)
-                )
-                old_outlines = [known.get(id(path)) for path in sources]
-                old_sources = [
-                    None if old is None else path
-                    for path, old in zip(sources, old_outlines, strict=True)
-                ]
             outlines = [
-                old if path is source else path[:, ::-1].astype(np.float64)
-                for path, source, old in zip(
-                    sources, old_sources, old_outlines, strict=True
-                )
+                shapes[i]._cached('outline_xy', partial(_xy, path))
+                for i, path in zip(indices, sources, strict=True)
             ]
-            self._outlines_2d = (sources, outlines)
             order, offsets = np.arange(len(indices)), np.zeros(len(indices))
             planes = self._plane_data(
                 2, order, indices, offsets, outlines, sources
             )
             bricks.set_planes([planes])
         else:
-            self._outlines_2d = ([], [])
             bricks.set_planes([])
         self.node.shape_edges.visible = False
 
@@ -250,8 +232,8 @@ class ShapesBricksLayer:
     ):
         """The matrix (planes -> visual) and data of the shapes in a stack of
         parallel planes, from their places in the draw order (of all the
-        stacks), the offsets of their planes, their outlines (x, y, z), and
-        the arrays that tell which were edited."""
+        stacks), the offsets of their planes, their outlines (x, y, z; or
+        x, y if in the plane), and the arrays that tell which were edited."""
         data_view = self.layer._data_view
         shapes = [data_view.shapes[i] for i in indices]
         # (from the middle plane)
@@ -321,9 +303,12 @@ class ShapesBricksLayer:
 
     def clear(self) -> None:
         self._slab_window = None
-        self._outlines_2d = ([], [])
         self.node.shape_bricks.set_planes([])
         self.node.shape_edges.visible = False
+
+
+def _xy(path):
+    return path[:, ::-1].astype(np.float64)
 
 
 @lru_cache(maxsize=1 << 14)

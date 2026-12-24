@@ -384,14 +384,7 @@ def test_segments_are_sorted_by_distance_from_the_reference_point():
         )
     ]
     n = len(paths)
-    sh = {
-        'o': np.zeros((n, 3)),
-        'ux': np.tile([1.0, 0, 0], (n, 1)),
-        'uy': np.tile([0, 1.0, 0], (n, 1)),
-        'closed': np.ones(n, bool),
-        'hw': np.full(n, 0.5),
-        'paths': paths,
-    }
+    sh = sb._gather([(np.eye(4), _path_data(paths))])
     v3 = np.c_[np.concatenate(paths), np.zeros(30 * n)]
     grid = sb.make_grid(v3, sh['hw'], stack=(2, np.zeros(n)))
     out = sb.build_bricks(sh, grid)
@@ -1144,7 +1137,6 @@ def test_averages_follow_edits(planes):
     fill[20] = (0, 1, 0, 1)
     assert visual._try_incremental(shapes(paths, fill))
     full = shapes(paths, fill)
-    full['aabb'] = sb._aabb(full, np.arange(n))[0]
     out = sb.build_bricks(full, visual._grid)
     at, values = lod.brick_averages(
         out['cover'], full['fill'], full['edge'], full['hw']
@@ -1207,8 +1199,7 @@ def test_bulk_edits_keep_the_lists():
         alpha = v._shape_table()[: n + dead, 1, 1:3]
         assert np.sum(np.all(alpha == 0, axis=1)) == dead
         averages = v._leaves.copy()
-        v._covers = None
-        v._average(v._covers)
+        v._average(None)
         np.testing.assert_allclose(v._leaves, averages, atol=atol)
         # (a wider stroke reaches more bricks: about the same area in all)
         np.testing.assert_allclose(

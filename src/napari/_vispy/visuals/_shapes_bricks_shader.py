@@ -3,6 +3,7 @@
 from napari._vispy.visuals._shapes_bricks_lod import LOD_FACTOR
 
 SHAPE_TEXELS = 6  # bounding ball, stroke metadata, plane axes, colors
+BLOCK = 4  # bricks across a block of the coarse level (skipped if empty)
 # Lists of bricks: at pairs of texels, counted from this one (as float32)
 MID_PAIR = 1 << 24
 
@@ -20,6 +21,7 @@ void main() {
 FRAGMENT_SHADER = (
     f'#define SHAPE_TEXELS {float(SHAPE_TEXELS)}\n'
     f'#define MID_PAIR {float(MID_PAIR)}\n'
+    f'#define BLOCK {float(BLOCK)}\n'
     f'#define LOD_FACTOR {float(LOD_FACTOR)}\n'
     f'#define LOD_STEP {float(LOD_FACTOR) ** 0.5}\n'
     r"""
@@ -42,7 +44,7 @@ uniform float u_dz;
 uniform float u_opacity;
 uniform float u_affine_px; // constant pixel size for affine views
 uniform float u_margin;  // of the lists, beyond the half widths
-// coarse level: entries in each block of 4x4x4 bricks (empty: skipped)
+// coarse level: entries in each block of BLOCK^3 bricks (empty: skipped)
 uniform sampler2D u_coarse;
 uniform float u_coarse_width;
 uniform vec2 u_coarse_inv;
@@ -295,7 +297,7 @@ void main() {
     float px_max = max(px_at(t0), px_at(t1));
     float stroke_reach = max(u_hw_max, 0.5 * px_max) + 0.5 * px_max;
     bool sorted_by_plane = u_stack.w > 1.5 && u_move.w < 0.5 &&
-        ((perpendicular && (!u_slab || u_stack.z == 1.0))
+        (perpendicular
             || (!u_slab
                 && (abs(ray_normal) * u_margin > stroke_reach + slack
                     || (u_hw_max < 0.5 * px_max && abs(ray_normal) > 0.125))));
@@ -303,8 +305,8 @@ void main() {
     float coarse_n = 0.0;
     // Walk occupied bricks front to back.
     for (int it = 0; it < 2048; it++) {
-        // the block of 4x4x4 bricks: empty, jump past it
-        vec3 blk = floor(c * 0.25);
+        // the block of bricks: empty, jump past it
+        vec3 blk = floor(c / BLOCK);
         if (blk != cblk) {
             cblk = blk;
             coarse_n = fetch_block((blk.z * u_nc.y + blk.y) * u_nc.x + blk.x);
@@ -326,13 +328,13 @@ void main() {
                 }
             }
         }
-        bool skip = coarse_n < 0.5 && u_move.w < 0.5 && w <= 4.0;
+        bool skip = coarse_n < 0.5 && u_move.w < 0.5 && w <= BLOCK;
         if (!skip && w == 0.0) {
             bk = fetch_brick((c.z * u_n.y + c.y) * u_n.x + c.x);
             if (u_use_lod && bk.y > LOD_CROWD) w = 1.0;
         }
         if (skip || w > 0.0) {
-            if (skip) w = 4.0;
+            if (skip) w = BLOCK;
             blk = floor(c / w);
             vec3 b_lo = blk * w;
             vec3 b_hi = b_lo + w;
@@ -376,7 +378,7 @@ void main() {
             float za = dot(u_stack.xyz, ro + t_in * rd) - zc;
             float zb = dot(u_stack.xyz, ro + t_out * rd) - zc;
             float gap = max(bk.z - max(za, zb), min(za, zb) - bk.w);
-            if (gap > u_hw_max + 1.5 * px_at(t_out)) cnt = 0.0;
+            if (gap > u_hw_max + 1.5 * px_out) cnt = 0.0;
         }
         // pass 0: the shapes being dragged, from the brick under the pixel
         // less their offset; pass 1: the others, from this brick
@@ -458,9 +460,13 @@ void main() {
                 if ((pass == 0) != (s0.x > 0.5)) continue;
                 vec4 s1 = fetch(sh + 2.0);
                 vec3 UY = fetch(sh + 3.0).xyz;
-                R = pass_center + fetch_from(list, ei + 1.0).xyz;
                 vec3 UX = s1.xyz;
-                if (u_stack.w < 0.5) N = cross(UX, UY);
+                // (exactly: so far, the plane from the entry)
+                if (u_stack.w > 0.5) {
+                    R = pass_center + fetch_from(list, ei + 1.0).xyz;
+                } else {
+                    N = cross(UX, UY);
+                }
                 float hw0 = s0.w;
                 float dn = dot(N, rd);
                 float plane_t = abs(dn) > 1e-9 ? dot(N, R - pass_origin) / dn : 1e30;
@@ -476,9 +482,8 @@ void main() {
                     // Reject a brick whose ray interval stays beyond the stroke.
                     float s_in = dot(N, pass_origin + t_in * rd - R);
                     float s_out = dot(N, pass_origin + t_out * rd - R);
-                    float px_far = px_at(t_out);
                     if (s_in * s_out > 0.0
-                        && min(abs(s_in), abs(s_out)) > hw0 + px_far) continue;
+                        && min(abs(s_in), abs(s_out)) > hw0 + px_out) continue;
                 }
                 float fa = s0.y * u_opacity;
                 float ea = s0.z * u_opacity;
@@ -502,12 +507,6 @@ void main() {
                 vec3 local_origin = vec3(dot(rel, UX), dot(rel, UY), dot(rel, N));
                 vec3 local_direction = vec3(dot(rd, UX), dot(rd, UY), dn);
                 vec2 p = local_origin.xy + fill_t * local_direction.xy;
-                // (the reference point is the origin of the segments)
-                vec2 ref = vec2(0.0);
-                // the plane along the slab axis (strokes are cut to the slab)
-                float sR = R.z;
-                float aux = UX.z;
-                float auy = UY.z;
                 float d2p = 1e30;
                 float dray2 = 1e30;
                 float stroke_t = 0.0;
@@ -560,25 +559,16 @@ void main() {
                             continue;
                         }
                         vec2 a = ab.xy;
-                        vec2 b = ab.zw;
-                        vec2 ev = b - a;
+                        vec2 ev = ab.zw - a;
                         float ee = max(dot(ev, ev), 1e-30);
-                        if (do_fill) {
-                            if (((orient(a, b, ref) > 0.0) != (orient(a, b, p) > 0.0))
-                                && ((orient(ref, p, a) > 0.0)
-                                    != (orient(ref, p, b) > 0.0))) {
-                                inside = !inside;
-                            }
-                            vec2 pa = p - a;
-                            vec2 dv = pa - clamp(dot(pa, ev) / ee, 0.0, 1.0) * ev;
-                            d2p = min(d2p, dot(dv, dv));
-                        }
+                        if (do_fill) test_edge(ab, p, vec3(0.0), inside, d2p);
                         if (do_stroke) {
                             float q_lo = 0.0;
                             float q_hi = 1.0;
                             if (u_slab) {
-                                float da = sR + a.x * aux + a.y * auy;
-                                float de = ev.x * aux + ev.y * auy;
+                                // (z: along the slab axis)
+                                float da = R.z + a.x * UX.z + a.y * UY.z;
+                                float de = ev.x * UX.z + ev.y * UY.z;
                                 if (abs(de) > 1e-12) {
                                     float qa = (u_slab_range.x - da) / de;
                                     float qb = (u_slab_range.y - da) / de;

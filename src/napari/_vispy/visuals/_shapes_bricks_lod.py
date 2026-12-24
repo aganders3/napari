@@ -26,12 +26,14 @@ _ROWS_BEFORE = _ROWS_AFTER ^ _ALL
 _MOST = 1 << 16  # shapes of a brick to composite, at most
 
 
-def _count_bits(masks):
+def _covered(masks):
+    """The part (0..1) of the samples in each mask."""
     if hasattr(np, 'bitwise_count'):
-        return np.bitwise_count(masks)
-    # (numpy < 2)
-    bits = np.unpackbits(np.ascontiguousarray(masks).view(np.uint8))
-    return bits.reshape(-1, 64).sum(1)
+        count = np.bitwise_count(masks)
+    else:  # (numpy < 2)
+        bits = np.unpackbits(np.ascontiguousarray(masks).view(np.uint8))
+        count = bits.reshape(-1, 64).sum(1)
+    return count / np.float32(64)
 
 
 def _first_sample(x):
@@ -74,12 +76,10 @@ def _lengths(a, b, grow):
     with np.errstate(divide='ignore', invalid='ignore'):
         for ax in range(a.shape[1]):
             half = 0.5 + grow[:, ax]
-            ta, tb = (
-                (-half - a[:, ax]) / d[:, ax],
-                (half - a[:, ax]) / d[:, ax],
-            )
-            off = (d[:, ax] == 0) & (np.abs(a[:, ax]) > half)
-            t0 = np.fmax(t0, np.where(off, 2.0, np.fmin(ta, tb)))
+            # (parallel: both are infinite, of one sign if it is outside)
+            ta = (-half - a[:, ax]) / d[:, ax]
+            tb = (half - a[:, ax]) / d[:, ax]
+            t0 = np.fmax(t0, np.fmin(ta, tb))
             t1 = np.fmin(t1, np.fmax(ta, tb))
     return np.maximum(t1 - t0, 0)
 
@@ -167,14 +167,11 @@ def coverage(shapes, grid, out, local):
         line[es] = 2 * length * nrm[es, k] / area
     # composited in order: the top of each plane first
     k = grid['stack']
-    n_s = len(shapes['hw'])
     if k is None:
-        key = brick * n_s + n_s - 1 - local
+        n_s = len(shapes['hw'])
+        order = np.argsort(brick * n_s + n_s - 1 - local, kind='stable')
     else:
-        rank = np.empty(n_s, np.int64)
-        rank[np.lexsort((-np.arange(n_s), shapes['o'][:, k]))] = np.arange(n_s)
-        key = brick * n_s + rank[local]
-    order = np.argsort(key, kind='stable')
+        order = np.arange(n_e)  # (as they are listed)
     start = np.flatnonzero(np.diff(brick, prepend=-1) != 0)
     count = np.diff(np.append(start, n_e))
     longest = np.argsort(-count, kind='stable')
@@ -216,8 +213,8 @@ def brick_averages(cover, fill, edge, hw):
     n_b = len(start)
     seen = np.zeros(n_b, np.uint64)  # the samples covered so far
     n_seen = np.zeros(n_b, np.float32)  # (how much of the brick they are)
-    total = np.zeros(n_b, np.float32)  # opacity
     res = np.zeros((n_b, 7), np.float32)
+    total = res[:, 3]  # opacity (a view)
     stop = np.searchsorted(-count, -np.arange(min(count[0], _MOST)), 'left')
     for r, m in enumerate(stop):
         es = order[start[:m] + r]
@@ -226,8 +223,8 @@ def brick_averages(cover, fill, edge, hw):
         f, e = fill[s], edge[s]
         w_edge = line[es] * e[:, 3] * (1.0 - total[:m])
         now = mask[es]
-        new = _count_bits(now & ~seen[:m]) / np.float32(64)
-        both = _count_bits(now & seen[:m]) / np.float32(64)
+        new = _covered(now & ~seen[:m])
+        both = _covered(now & seen[:m])
         clear = 1.0 - total[:m] / np.maximum(n_seen[:m], total[:m] + 1e-9)
         w_fill = f[:, 3] * (new + both * clear)
         w_fill *= 1.0 - 0.5 * line[es] / np.maximum(
@@ -235,23 +232,33 @@ def brick_averages(cover, fill, edge, hw):
         )
         w_fill = np.minimum(w_fill, 1.0 - total[:m] - w_edge)
         res[:m, :3] += w_fill[:, None] * f[:, :3] + w_edge[:, None] * e[:, :3]
-        res[:m, 3] += w_fill + w_edge
         res[:m, 4:] += (
             w_fill[:, None] * slope[es] + w_edge[:, None] * round_[es]
         )
         total[:m] += w_fill + w_edge
         seen[:m] |= now
-        n_seen[:m] = _count_bits(seen[:m]) / np.float32(64)
+        n_seen[:m] = _covered(seen[:m])
     np.minimum(res[:, 4:], 1.0, out=res[:, 4:])
     return cover['brick'], res
 
 
-def _pool(v, f, how, axis):
-    """v (z, y, x, ...) reduced along one axis, f at a time."""
-    return how.reduceat(v, np.arange(0, v.shape[axis], f), axis=axis)
+def _pool(v, how, axis=0):
+    """v (z, y, x, ...) reduced along one axis, LOD_FACTOR at a time."""
+    if v.shape[axis] == 1:
+        return v  # (a flat layer: much faster)
+    return how.reduceat(v, np.arange(0, v.shape[axis], LOD_FACTOR), axis=axis)
 
 
-def pyramid(leaves, f=LOD_FACTOR):
+def _mean(v, axis, widths, wider):
+    """The means of v along one axis, LOD_FACTOR at a time, weighted by the
+    widths of the nodes (wider: of the nodes they are pooled in)."""
+    shape = [1] * v.ndim
+    shape[axis] = -1
+    total = _pool(v * widths[axis].reshape(shape), np.add, axis)
+    return total / wider[axis].reshape(shape)
+
+
+def pyramid(leaves):
     """All the levels of the tree, one after the other, from the averages of
     the bricks (z, y, x, 7): (n, 2, 4) texels: color, -; opacities, -."""
     levels = []
@@ -265,24 +272,17 @@ def pyramid(leaves, f=LOD_FACTOR):
         levels.append(tex.reshape(-1, 2, 4))
         if max(v.shape[:3]) == 1:
             return np.concatenate(levels)
-        wider = [_pool(w, f, np.add, 0) for w in widths]
-
-        def mean(values, axis, widths=widths, wider=wider):
-            shape = [1] * values.ndim
-            shape[axis] = -1
-            total = _pool(
-                values * widths[axis].reshape(shape), f, np.add, axis
-            )
-            return total / wider[axis].reshape(shape)
-
-        color = mean(mean(mean(v[..., :4], 0), 1), 2)
+        wider = [_pool(w, np.add) for w in widths]
+        color = v[..., :4]
+        for axis in range(3):
+            color = _mean(color, axis, widths, wider)
         up = np.empty((*color.shape[:3], 7), np.float32)
         up[..., :4] = color
         for axis in range(3):
             # through the nodes along the axis; the mean across it
             clear = 1.0 - v[..., 6 - axis]
-            clear = _pool(clear, f, np.multiply, axis)
+            clear = _pool(clear, np.multiply, axis)
             for other in {0, 1, 2} - {axis}:
-                clear = mean(clear, other)
+                clear = _mean(clear, other, widths, wider)
             up[..., 6 - axis] = 1.0 - clear
         v, widths = up, wider

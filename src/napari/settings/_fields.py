@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, SupportsInt
 from pydantic_core import core_schema
 
 from napari.utils.logo import available_logos
+from napari.utils.rendering_backend import available_backends
 from napari.utils.theme import available_themes, is_theme_available
 
 if TYPE_CHECKING:
@@ -88,6 +89,23 @@ class Theme(StrField):
     @classmethod
     def _valid_option(cls, v: str) -> bool:
         return is_theme_available(v)
+
+
+class RenderingBackend(StrField):
+    """
+    Custom type to dynamically list the installed rendering backends.
+    """
+
+    @classmethod
+    def _available_options(cls) -> list[str]:
+        return available_backends()
+
+    @classmethod
+    def _valid_option(cls, v: str) -> bool:
+        # Accept backends that aren't installed, so that uninstalling one
+        # doesn't make the settings file invalid. napari falls back to vispy
+        # when it creates a viewer.
+        return True
 
 
 @total_ordering

@@ -3,24 +3,17 @@ from enum import StrEnum
 from pydantic import AliasChoices, Field
 
 from napari.settings._base import EventedSettings
+from napari.settings._fields import RenderingBackend
 from napari.utils.colormap_backend import (
     ColormapBackend,
     set_backend as set_colormap_backend,
 )
 from napari.utils.events import Event
+from napari.utils.rendering_backend import DEFAULT_BACKEND
 from napari.utils.triangulation_backend import (
     TriangulationBackend,
     set_backend as set_triangulation_backend,
 )
-
-
-class RenderingBackend(StrEnum):
-    """
-    Enum for the canvas rendering backend.
-    """
-
-    vispy = 'vispy'
-    pygfx = 'pygfx'
 
 
 class PaletteFuzzySearch(StrEnum):
@@ -151,12 +144,13 @@ class ExperimentalSettings(EventedSettings):
     )
 
     rendering_backend: RenderingBackend = Field(
-        default=RenderingBackend.vispy,
+        default=RenderingBackend(DEFAULT_BACKEND),
         title='Rendering backend for new viewers',
         description=(
-            "'vispy' is the default OpenGL backend.\n"
-            "'pygfx' is an experimental WebGPU backend and requires the optional\n"
-            "'napari-pygfx' package. If it is not installed, napari uses vispy.\n"
+            "'vispy' is the default. Other installed packages can add backends to\n"
+            'this list. They are experimental: features may be missing, and they may\n'
+            'stop working when napari is updated.\n'
+            "If the chosen backend can't be loaded, napari uses vispy.\n"
             'Applies to viewers created after the change.'
         ),
         json_schema_extra={'requires_restart': True},

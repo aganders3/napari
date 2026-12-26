@@ -312,6 +312,14 @@ class PreferencesDialog(QDialog):
                 schema['properties'].pop(val, None)
                 values.pop(val, None)
 
+        # A rendering backend stays in the settings if its package is
+        # uninstalled. List it anyway, so the dropdown can show the value.
+        backend = values.get('rendering_backend')
+        if field_name == 'experimental' and backend is not None:
+            options = schema['properties']['rendering_backend']['enum']
+            if backend not in options:
+                options.append(backend)
+
         return schema, values
 
     def _restore_default_dialog(self):

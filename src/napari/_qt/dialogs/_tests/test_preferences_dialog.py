@@ -76,6 +76,22 @@ def test_prefdialog_populated(pref):
     assert pref._stack.count() == len(list(subfields)) + number_of_plugins + 1
 
 
+def test_rendering_backend_not_installed_is_listed(qtbot):
+    with pytest.warns(UserWarning, match='Restart required'):
+        get_settings().experimental.rendering_backend = 'missing'
+    dlg = PreferencesDialog()
+    qtbot.addWidget(dlg)
+    schema, values = dlg._get_page_dict(
+        'experimental',
+        NapariSettings.model_fields['experimental'],
+        get_settings(),
+    )
+    assert values['rendering_backend'] == 'missing'
+    assert {'vispy', 'missing'} <= set(
+        schema['properties']['rendering_backend']['enum']
+    )
+
+
 def test_add_plugin(mock_pm, pref):
     assert len(get_plugin_settings()) == len(
         plugin_configuration_generator(mock_pm)

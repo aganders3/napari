@@ -59,6 +59,7 @@ from napari.utils.key_bindings import KeymapHandler
 from napari.utils.misc import in_ipython, in_jupyter
 from napari.utils.naming import CallerFrame
 from napari.utils.notifications import notification_manager, show_info
+from napari.utils.rendering_backend import DEFAULT_BACKEND, load_canvas_class
 
 from napari._vispy import VispyCanvas  # isort:skip
 
@@ -119,23 +120,12 @@ def _npe2_decode_selected_filter(
 def _canvas_class_from_settings() -> type[CanvasBackend]:
     """Return the canvas class for ``experimental.rendering_backend``.
 
-    Falls back to vispy, with a warning, if the backend's package is missing.
+    Falls back to vispy, with a warning, if the backend can't be loaded.
     """
-    from napari.settings._experimental import RenderingBackend
-
     backend = get_settings().experimental.rendering_backend
-    if backend == RenderingBackend.pygfx:
-        try:
-            from napari_pygfx import PygfxCanvas
-        except ImportError:
-            warnings.warn(
-                "The 'pygfx' rendering backend requires the 'napari-pygfx' "
-                'package. Using vispy.',
-                stacklevel=3,
-            )
-        else:
-            return PygfxCanvas
-    return VispyCanvas
+    if backend == DEFAULT_BACKEND:
+        return VispyCanvas
+    return load_canvas_class(backend) or VispyCanvas
 
 
 class QtViewer(QSplitter):

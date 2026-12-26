@@ -22,7 +22,13 @@ class CanvasBackend(Protocol):
     ``VispyCanvas`` is the default implementation. Other backends (selected by
     the ``experimental.rendering_backend`` setting, or passed to ``QtViewer``
     as ``canvas_class``) only need to match this shape; they don't need to
-    import or subclass anything from napari.
+    import or subclass anything from napari. See
+    ``napari.utils.rendering_backend`` for how a package registers one.
+
+    .. warning::
+
+        This is experimental and not public API. Members can be added, changed
+        or removed in any napari release, without a deprecation period.
     """
 
     layer_to_visual: dict[Layer, Any]

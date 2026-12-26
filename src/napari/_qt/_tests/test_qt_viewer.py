@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import gc
 import os
-import sys
-import types
 import typing
 from itertools import product, takewhile
 from math import isclose
@@ -90,30 +88,25 @@ def test_canvas_class_from_settings_default() -> None:
     assert _canvas_class_from_settings() is VispyCanvas
 
 
-def test_canvas_class_from_settings_pygfx(
+def test_canvas_class_from_settings_plugin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class FakePygfxCanvas(VispyCanvas):
+    class FakeCanvas(VispyCanvas):
         pass
 
-    monkeypatch.setitem(
-        sys.modules,
-        'napari_pygfx',
-        types.SimpleNamespace(PygfxCanvas=FakePygfxCanvas),
+    monkeypatch.setattr(
+        'napari._qt.qt_viewer.load_canvas_class',
+        {'fake': FakeCanvas}.get,
     )
     with pytest.warns(UserWarning, match='Restart required'):
-        get_settings().experimental.rendering_backend = 'pygfx'
-    assert _canvas_class_from_settings() is FakePygfxCanvas
+        get_settings().experimental.rendering_backend = 'fake'
+    assert _canvas_class_from_settings() is FakeCanvas
 
 
-def test_canvas_class_from_settings_pygfx_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # None in sys.modules makes the import raise ImportError
-    monkeypatch.setitem(sys.modules, 'napari_pygfx', None)
+def test_canvas_class_from_settings_not_installed() -> None:
     with pytest.warns(UserWarning, match='Restart required'):
-        get_settings().experimental.rendering_backend = 'pygfx'
-    with pytest.warns(UserWarning, match='napari-pygfx'):
+        get_settings().experimental.rendering_backend = 'missing'
+    with pytest.warns(UserWarning, match="'missing'.*not installed"):
         assert _canvas_class_from_settings() is VispyCanvas
 
 

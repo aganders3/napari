@@ -25,6 +25,15 @@ class CanvasBackend(Protocol):
     import or subclass anything from napari. See
     ``napari.utils.rendering_backend`` for how a package registers one.
 
+    Matching the members isn't enough. The canvas must also:
+
+    - set ``viewer.dims._play_ready = True`` after each draw, because playback
+      waits for it before moving to the next frame;
+    - call ``_enter_canvas`` and ``_leave_canvas`` on the parent ``QtViewer``
+      when the mouse enters and leaves the native widget;
+    - remove a layer's visual when ``viewer.layers.events.removed`` fires.
+      ``QtViewer`` only tells the canvas about added layers.
+
     .. warning::
 
         This is experimental and not public API. Members can be added, changed

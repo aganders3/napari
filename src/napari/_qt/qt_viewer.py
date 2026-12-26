@@ -213,7 +213,6 @@ class QtViewer(QSplitter):
         main_layout.setContentsMargins(0, 2, 0, 2)
         main_layout.setSpacing(0)
 
-        # This dictionary holds the corresponding vispy visual for each layer
         if canvas_class is None:
             canvas_class = _canvas_class_from_settings()
         self.canvas: CanvasBackend = canvas_class(

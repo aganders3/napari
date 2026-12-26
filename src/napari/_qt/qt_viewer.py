@@ -60,7 +60,7 @@ from napari.utils.misc import in_ipython, in_jupyter
 from napari.utils.naming import CallerFrame
 from napari.utils.notifications import notification_manager, show_info
 
-from napari._vispy import VispyCanvas, create_vispy_layer  # isort:skip
+from napari._vispy import VispyCanvas  # isort:skip
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -232,9 +232,6 @@ class QtViewer(QSplitter):
         self.viewer._layer_slicer.events.ready.connect(self._emit_slice_ready)
 
         self._on_active_change()
-        self.viewer.layers.events.inserted.connect(self._update_camera_depth)
-        self.viewer.layers.events.removed.connect(self._update_camera_depth)
-        self.viewer.dims.events.ndisplay.connect(self._update_camera_depth)
         self.viewer.layers.events.inserted.connect(self._update_welcome_screen)
         self.viewer.layers.events.removed.connect(self._update_welcome_screen)
         self.viewer.layers.selection.events.active.connect(
@@ -267,7 +264,7 @@ class QtViewer(QSplitter):
         )
 
         for layer in self.viewer.layers:
-            self._add_layer(layer)
+            self.canvas.add_visual_for_layer(layer)
 
         # set up welcome screen
         self._set_welcome_visible(False)
@@ -662,15 +659,14 @@ class QtViewer(QSplitter):
         )
 
     def _on_add_layer_change(self, event: Event) -> None:
-        """When a layer is added, set its parent and order.
+        """When a layer is added, add its visual to the canvas.
 
         Parameters
         ----------
         event : napari.utils.event.Event
             The napari event that triggered this method.
         """
-        layer = event.value
-        self._add_layer(layer)
+        self.canvas.add_visual_for_layer(event.value)
 
     def _add_future(
         self, future: Future, add_result: Callable[..., None]
@@ -715,77 +711,6 @@ class QtViewer(QSplitter):
             )
             return
         add_result(future.result(), viewer=self.viewer)
-
-    def _update_camera_depth(self) -> None:
-        """When the layer extents change, update the camera depth.
-
-        The camera depth is the difference between the near clipping plane
-        and the far clipping plane in a scene. If they are set too high
-        relative to the actual depth of a scene, precision issues can arise
-        in the depth of objects in the scene, with objects at the back
-        seeming to pop to the front.
-
-        See: https://github.com/napari/napari/issues/2138
-        """
-        if self.viewer.dims.ndisplay == 2:
-            # don't bother updating 3D camera if we're not using it
-            return
-        # otherwise, set depth to diameter of displayed dimensions
-        extent = self.viewer.layers.extent
-        # we add a step because the difference is *right* at the point
-        # coordinates, not accounting for voxel size:
-        # >>> viewer.add_image(np.random.random((2, 3, 4, 5)))
-        # >>> viewer.layers.extent
-        # Extent(
-        #     data=None,
-        #     world=array([[0., 0., 0., 0.],
-        #                  [1., 2., 3., 4.]]),
-        #     step=array([1., 1., 1., 1.]),
-        # )
-        extent_all = extent.world[1] - extent.world[0] + extent.step
-        extent_displayed = extent_all[list(self.viewer.dims.displayed)]
-        diameter = np.linalg.norm(extent_displayed)
-        # Use 128x the diameter to avoid aggressive near- and far-plane
-        # clipping in perspective projection, while still preserving enough
-        # bit depth in the depth buffer to avoid artifacts. See discussion at:
-        # https://github.com/napari/napari/pull/7529#issuecomment-2594203871
-        #
-        # If depth_value becomes too large, the projection matrix entry
-        # M[2,2] = -(f+n)/(f-n) rounds to exactly -1.0 in float32
-        # (vispy builds the frustum in float32), making the far-plane
-        # inverse singular and breaking volume raycasting (renders black).
-        # Vispy sets far/near = depth_value * 10, so we cap at
-        # depth_value < 2 / (10 * float32_eps). See
-        # https://github.com/vispy/vispy/blob/0a6da357/vispy/scene/cameras/perspective.py#L322
-        max_depth = 2.0 / (10.0 * np.finfo(np.float32).eps)
-        for camera in [self.canvas.camera] + self.canvas.grid_cameras:
-            camera._3D_camera.depth_value = min(128 * diameter, max_depth)
-
-    def _add_layer(self, layer: Layer) -> None:
-        """When a layer is added, set its parent and order.
-
-        Parameters
-        ----------
-        layer : napari.layers.Layer
-            Layer to be added.
-        """
-        vispy_layer = create_vispy_layer(
-            layer, font_info=self.canvas.font_info()
-        )
-
-        # QtPoll is experimental.
-        if self._qt_poll is not None:
-            # QtPoll will call VipyBaseImage._on_poll() when the camera
-            # moves or the timer goes off.
-            self._qt_poll.events.poll.connect(vispy_layer._on_poll)
-
-            # In the other direction, some visuals need to tell QtPoll to
-            # start polling. When they receive new data they need to be
-            # polled to load it, even if the camera is not moving.
-            if vispy_layer.events is not None:
-                vispy_layer.events.loaded.connect(self._qt_poll.wake_up)
-
-        self.canvas.add_layer_visual_mapping(layer, vispy_layer)
 
     def _remove_invalid_chars(self, selected_layer_name: str) -> str:
         """Removes invalid characters from selected layer name to suggest a filename.
@@ -1270,9 +1195,7 @@ class QtViewer(QSplitter):
         """
         if event is None:
             return
-        self.canvas._scene_canvas._backend._keyEvent(
-            self.canvas._scene_canvas.events.key_press, event
-        )
+        self.canvas.dispatch_key_press(event)
         event.accept()
 
     def keyReleaseEvent(self, event: QKeyEvent | None) -> None:
@@ -1285,9 +1208,7 @@ class QtViewer(QSplitter):
         """
         if event is None:
             return
-        self.canvas._scene_canvas._backend._keyEvent(
-            self.canvas._scene_canvas.events.key_release, event
-        )
+        self.canvas.dispatch_key_release(event)
         event.accept()
 
     def dragEnterEvent(self, event: QDragEnterEvent | None) -> None:

@@ -312,6 +312,15 @@ class PreferencesDialog(QDialog):
                 schema['properties'].pop(val, None)
                 values.pop(val, None)
 
+        # A setting can hold a value that isn't available now, such as a
+        # rendering backend whose package was uninstalled. List it anyway,
+        # because the dropdown can't show a value that isn't an option.
+        for name, prop in schema['properties'].items():
+            value = values.get(name)
+            options = prop.get('enum')
+            if options and isinstance(value, str) and value not in options:
+                options.append(value)
+
         return schema, values
 
     def _restore_default_dialog(self):

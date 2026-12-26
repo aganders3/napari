@@ -3,11 +3,13 @@ from enum import StrEnum
 from pydantic import AliasChoices, Field
 
 from napari.settings._base import EventedSettings
+from napari.settings._fields import RenderingBackend
 from napari.utils.colormap_backend import (
     ColormapBackend,
     set_backend as set_colormap_backend,
 )
 from napari.utils.events import Event
+from napari.utils.rendering_backend import DEFAULT_BACKEND
 from napari.utils.triangulation_backend import (
     TriangulationBackend,
     set_backend as set_triangulation_backend,
@@ -139,6 +141,19 @@ class ExperimentalSettings(EventedSettings):
             'dynamically (even when a single layer is selected).\n'
             'Happens by default with multiple layers.'
         ),
+    )
+
+    rendering_backend: RenderingBackend = Field(
+        default=RenderingBackend(DEFAULT_BACKEND),
+        title='Rendering backend for new viewers',
+        description=(
+            "'vispy' is the default. Other installed packages can add backends to\n"
+            'this list. They are experimental: features may be missing, and they may\n'
+            'stop working when napari is updated.\n'
+            "If the chosen backend can't be loaded, napari uses vispy.\n"
+            'Applies to viewers created after the change.'
+        ),
+        json_schema_extra={'requires_restart': True},
     )
 
     class NapariConfig:

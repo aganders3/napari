@@ -18,7 +18,7 @@ from qtpy.QtWidgets import QApplication, QMessageBox
 from scipy import ndimage as ndi
 from vispy.app import MouseEvent
 
-from napari._qt.qt_viewer import QtViewer
+from napari._qt.qt_viewer import QtViewer, _canvas_class_from_settings
 from napari._tests.utils import (
     add_layer_by_type,
     check_viewer_functioning,
@@ -27,6 +27,7 @@ from napari._tests.utils import (
     skip_on_win_ci,
 )
 from napari._vispy._tests.utils import vispy_image_scene_size
+from napari._vispy.canvas import VispyCanvas
 from napari.components.viewer_model import ViewerModel
 from napari.layers import Labels, Layer, Points
 from napari.settings import get_settings
@@ -81,6 +82,32 @@ def test_add_layer(
 
     add_layer_by_type(viewer_model, layer_class, data)
     check_viewer_functioning(viewer_model, qt_viewer, data, ndim)
+
+
+def test_canvas_class_from_settings_default() -> None:
+    assert _canvas_class_from_settings() is VispyCanvas
+
+
+def test_canvas_class_from_settings_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeCanvas(VispyCanvas):
+        pass
+
+    monkeypatch.setattr(
+        'napari._qt.qt_viewer.load_canvas_class',
+        {'fake': FakeCanvas}.get,
+    )
+    with pytest.warns(UserWarning, match='Restart required'):
+        get_settings().experimental.rendering_backend = 'fake'
+    assert _canvas_class_from_settings() is FakeCanvas
+
+
+def test_canvas_class_from_settings_not_installed() -> None:
+    with pytest.warns(UserWarning, match='Restart required'):
+        get_settings().experimental.rendering_backend = 'missing'
+    with pytest.warns(UserWarning, match="'missing'.*not installed"):
+        assert _canvas_class_from_settings() is VispyCanvas
 
 
 def test_new_labels(qt_viewer: QtViewer, viewer_model: ViewerModel) -> None:
